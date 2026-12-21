@@ -1,5 +1,6 @@
 #import "LWRTimeList.h"
 #import "LWRPhotoList.h"
+#import <PhotosUI/PhotosUI.h>
 #import "../Schedule.h"
 
 static NSString *const ConfigPath = @"/var/mobile/Media/LockWallRotation/config.plist";
@@ -36,11 +37,12 @@ static void LWRError(UIViewController *vc, NSString *message) {
     [vc presentViewController:alert animated:YES completion:nil];
 }
 
-@interface LWRWheelController : UIViewController <UIPickerViewDataSource, UIPickerViewDelegate>
+@interface LWRWheelController : UIViewController <UIPickerViewDataSource, UIPickerViewDelegate, PHPickerViewControllerDelegate>
 @property (nonatomic) NSInteger initialTime;
 @property (nonatomic, strong) UIPickerView *wheel;
 @property (nonatomic, copy) NSString *photoName;
-@property (nonatomic, strong) UIButton *photoButton;
+@property (nonatomic, strong) UILabel *photoStatus;
+@property (nonatomic) BOOL importingPhoto;
 @property (nonatomic, strong) UIImageView *preview;
 @property (nonatomic, copy) NSString *(^onSave)(NSInteger, NSString *);
 @end
@@ -50,48 +52,73 @@ static void LWRError(UIViewController *vc, NSString *message) {
     self.title = @"배경화면 예약";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"저장" style:UIBarButtonItemStyleDone target:self action:@selector(saveTime)];
+    UIScrollView *scroll = [[UIScrollView alloc] init];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:scroll];
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 14;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:stack];
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+        [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:20],
+        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-20],
+        [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:20],
+        [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-20],
+        [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-40]
+    ]];
+    UILabel *photoHeading = [[UILabel alloc] init];
+    photoHeading.text = @"배경화면";
+    photoHeading.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    [stack addArrangedSubview:photoHeading];
+    self.preview = [[UIImageView alloc] init];
+    self.preview.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    self.preview.contentMode = UIViewContentModeScaleAspectFill;
+    self.preview.clipsToBounds = YES;
+    self.preview.layer.cornerRadius = 12;
+    [self.preview.widthAnchor constraintEqualToConstant:88].active = YES;
+    [self.preview.heightAnchor constraintEqualToConstant:144].active = YES;
+    self.photoStatus = [[UILabel alloc] init];
+    self.photoStatus.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    self.photoStatus.textColor = UIColor.secondaryLabelColor;
+    self.photoStatus.numberOfLines = 2;
+    UIStackView *actions = [[UIStackView alloc] init];
+    actions.axis = UILayoutConstraintAxisVertical;
+    actions.spacing = 4;
+    [actions addArrangedSubview:self.photoStatus];
+    NSArray *titles = @[@"사진 보관함에서 선택", @"등록된 배경화면 선택", @"자동 선택 (랜덤 / 순차)"];
+    NSArray *selectors = @[@"chooseLibraryPhoto", @"choosePhoto", @"useAutomaticPhoto"];
+    for (NSUInteger i=0;i<titles.count;i++) {
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+        [button setTitle:titles[i] forState:UIControlStateNormal];
+        button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+        button.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+        button.titleLabel.adjustsFontSizeToFitWidth = YES;
+        button.titleLabel.minimumScaleFactor = 0.75;
+        [button.heightAnchor constraintGreaterThanOrEqualToConstant:40].active = YES;
+        [button addTarget:self action:NSSelectorFromString(selectors[i]) forControlEvents:UIControlEventTouchUpInside];
+        [actions addArrangedSubview:button];
+    }
+    UIStackView *photoRow = [[UIStackView alloc] initWithArrangedSubviews:@[self.preview,actions]];
+    photoRow.axis = UILayoutConstraintAxisHorizontal;
+    photoRow.spacing = 16;
+    photoRow.alignment = UIStackViewAlignmentCenter;
+    [stack addArrangedSubview:photoRow];
     UILabel *label = [[UILabel alloc] init];
-    label.text = @"시(00~23) · 분(00~59)";
+    label.text = @"변경 시각 (24시간제)";
     label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
     label.textColor = UIColor.labelColor;
-    label.textAlignment = NSTextAlignmentCenter;
-    label.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:label];
+    [stack addArrangedSubview:label];
     self.wheel = [[UIPickerView alloc] init];
     self.wheel.dataSource = self;
     self.wheel.delegate = self;
-    self.wheel.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:self.wheel];
-    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [label.topAnchor constraintEqualToAnchor:safe.topAnchor constant:28],
-        [label.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
-        [label.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
-        [self.wheel.topAnchor constraintEqualToAnchor:label.bottomAnchor constant:16],
-        [self.wheel.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
-        [self.wheel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
-        [self.wheel.heightAnchor constraintEqualToConstant:216]
-    ]];
-    self.preview = [[UIImageView alloc] init];
-    self.preview.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
-    self.preview.contentMode = UIViewContentModeScaleAspectFit;
-    self.preview.clipsToBounds = YES;
-    self.preview.layer.cornerRadius = 12;
-    self.preview.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:self.preview];
-    self.photoButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.photoButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.photoButton addTarget:self action:@selector(choosePhoto) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:self.photoButton];
-    [NSLayoutConstraint activateConstraints:@[
-        [self.preview.topAnchor constraintEqualToAnchor:self.wheel.bottomAnchor constant:8],
-        [self.preview.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
-        [self.preview.heightAnchor constraintEqualToConstant:190],
-        [self.preview.widthAnchor constraintEqualToConstant:140],
-        [self.photoButton.topAnchor constraintEqualToAnchor:self.preview.bottomAnchor constant:12],
-        [self.photoButton.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
-        [self.photoButton.heightAnchor constraintGreaterThanOrEqualToConstant:44]
-    ]];
+    [self.wheel.heightAnchor constraintEqualToConstant:216].active = YES;
+    [stack addArrangedSubview:self.wheel];
     [self refreshPhoto];
     [self.wheel selectRow:self.initialTime/60 inComponent:0 animated:NO];
     [self.wheel selectRow:self.initialTime%60 inComponent:1 animated:NO];
@@ -103,9 +130,46 @@ static void LWRError(UIViewController *vc, NSString *message) {
 }
 - (void)refreshPhoto {
     self.preview.image = LWRPhotoThumbnail(self.photoName, 600) ?: [UIImage systemImageNamed:@"photo"];
-    [self.photoButton setTitle:self.photoName ? @"배경화면 변경" : @"배경화면 선택 (현재: 자동)" forState:UIControlStateNormal];
+    self.photoStatus.text = self.photoName ? @"지정 사진" : @"현재: 자동 선택";
+}
+- (void)useAutomaticPhoto {
+    if (self.importingPhoto) return;
+    self.photoName = nil;
+    [self refreshPhoto];
+}
+- (void)chooseLibraryPhoto {
+    if (self.importingPhoto) return;
+    PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
+    config.filter = PHPickerFilter.imagesFilter;
+    config.selectionLimit = 1;
+    config.preferredAssetRepresentationMode = PHPickerConfigurationAssetRepresentationModeCurrent;
+    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:config];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    if (!results.count) return;
+    self.importingPhoto = YES;
+    self.navigationItem.rightBarButtonItem.enabled = NO;
+    self.navigationItem.hidesBackButton = YES;
+    self.photoStatus.text = @"사진 가져오는 중…";
+    [results.firstObject.itemProvider loadFileRepresentationForTypeIdentifier:@"public.image" completionHandler:^(NSURL *url, NSError *error) {
+        @autoreleasepool {
+            NSString *name = error ? nil : LWRImportPhotoURL(url);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.importingPhoto = NO;
+                self.navigationItem.rightBarButtonItem.enabled = YES;
+                self.navigationItem.hidesBackButton = NO;
+                if (name) self.photoName = name;
+                [self refreshPhoto];
+                if (!name) LWRError(self, @"사진을 가져오지 못했습니다. 다른 사진을 선택해 주세요.");
+            });
+        }
+    }];
 }
 - (void)choosePhoto {
+    if (self.importingPhoto) return;
     LWRPhotoListController *photos = [[LWRPhotoListController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     __weak typeof(self) weakSelf = self;
     photos.onChoose = ^(NSString *name) {
@@ -115,6 +179,7 @@ static void LWRError(UIViewController *vc, NSString *message) {
     [self.navigationController pushViewController:photos animated:YES];
 }
 - (void)saveTime {
+    if (self.importingPhoto) return;
     NSInteger time = [self.wheel selectedRowInComponent:0]*60 + [self.wheel selectedRowInComponent:1];
     NSString *error = self.onSave ? self.onSave(time, self.photoName) : @"저장할 수 없습니다.";
     if (error) { LWRError(self,error); return; }
