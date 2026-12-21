@@ -2,6 +2,8 @@
 #import <ImageIO/ImageIO.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
+#import <dispatch/dispatch.h>
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
 #include <stdlib.h>
@@ -11,6 +13,13 @@
 static NSString * const Config = @"/var/mobile/Media/LockWallRotation/config.plist";
 static NSString * const PhotoFolder = @"/var/mobile/Media/LockWallRotation/Photos";
 static __weak UIViewController *CoverController;
+static __weak UIViewController *LastCoverController;
+static long long LastClockMinute = -1;
+static BOOL ClockPulseQueued = NO, ClockRecovered = NO;
+static BOOL LWRIsUILocked(void);
+static long long LastStatusMinute = -1;
+static NSMutableArray<NSString *> *StatusLines;
+static void LWRInstallClockHooks(void);
 static __weak UIView *ImageHost;
 static NSMapTable<UIView *, NSNumber *> *SuppressedWallpaperViews;
 static NSMapTable<UIView *, NSNumber *> *SuppressedFloatingLayers;
@@ -24,7 +33,7 @@ static UIImageView *ImageLayer;
 static UIImageView *TransitionImageLayer;
 static UIImage *CurrentImage;
 static NSString *CurrentPath;
-static NSTimer *RotationTimer;
+static dispatch_source_t RotationTimer;
 static int ScheduleTimes[LWR_DAY_MINUTES];
 static int ScheduleEnds[LWR_DAY_MINUTES];
 static NSDictionary *SlotEnds;
@@ -298,7 +307,14 @@ static void LWRUpdateTransitionBackground(UIWindow *window, UIView *root) {
         DiagnosticDirty = YES;
     }
     TransitionImageLayer.frame = background.bounds;
-    if (TransitionImageLayer.image != CurrentImage) TransitionImageLayer.image = CurrentImage;
+    if (TransitionImageLayer.image != CurrentImage) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        TransitionImageLayer.image = CurrentImage;
+        [TransitionImageLayer setNeedsDisplay];
+        [TransitionImageLayer.layer setNeedsDisplay];
+        [CATransaction commit];
+    }
     if (background.subviews.lastObject != TransitionImageLayer) [background bringSubviewToFront:TransitionImageLayer];
 }
 static void LWRDetach(void) {
@@ -342,7 +358,14 @@ static void LWRPresent(void) {
             [root insertSubview:ImageLayer atIndex:insertion];
         }
         ImageLayer.frame = root.bounds;
-        if (ImageLayer.image != CurrentImage) ImageLayer.image = CurrentImage;
+        if (ImageLayer.image != CurrentImage) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            ImageLayer.image = CurrentImage;
+            [ImageLayer setNeedsDisplay];
+            [ImageLayer.layer setNeedsDisplay];
+            [CATransaction commit];
+        }
         if (!window) {
             LWRHideWallpaperTree(root, root, YES, NO, 0);
             return;
@@ -384,7 +407,7 @@ static void LWRPresent(void) {
         if (LastDiagnosticRoot != root || DiagnosticDirty) {
             DiagnosticDirty = NO;
             LastDiagnosticRoot = root;
-            NSMutableString *report = [NSMutableString stringWithString:@"LockWallRotation v0.3.6 wallpaper hierarchy\n"];
+            NSMutableString *report = [NSMutableString stringWithString:@"LockWallRotation v0.3.7 wallpaper hierarchy\n"];
             NSUInteger count = 0;
             LWRRecordTree(window, report, 0, &count);
             [report writeToFile:@"/var/mobile/Media/LockWallRotation/wallpaper-diagnostic.txt"
@@ -411,8 +434,16 @@ static NSString *LWRSlotKey(NSDate *now, int *minute) {
 }
 
 static void LWRSchedule(void);
+static void LWRStopTimer(void) {
+    if (RotationTimer) { dispatch_source_cancel(RotationTimer); RotationTimer = nil; }
+}
 static void LWRRefresh(void) {
     if (Updating || !Visible) return;
+    if (ClockRecovered && (!LWRIsUILocked() || !CoverController.viewIfLoaded.window ||
+                           CoverController.viewIfLoaded.window.hidden)) {
+        ClockRecovered = NO; Visible = NO; CoverController = nil;
+        LWRStopTimer(); LWRDetach(); return;
+    }
     Updating = YES;
     @try {
         LWRReadSettings();
@@ -456,6 +487,20 @@ static void LWRRefresh(void) {
             }
         }
         LWRPresent();
+        // Bounded status log, no photos/filenames or notification content.
+        long long statusMinute = (long long)floor(NSDate.date.timeIntervalSince1970/60.0);
+        if (statusMinute != LastStatusMinute) {
+            LastStatusMinute = statusMinute;
+            if (!StatusLines) StatusLines = [NSMutableArray array];
+            [StatusLines addObject:[NSString stringWithFormat:@"%@ target=%@ applied=%@ image=%d main=%d transition=%d clockTick=%d",
+                 NSDate.date, slotKey ?: @"none", LastSlotKey ?: @"none", (int)(CurrentImage != nil),
+                 (int)(ImageLayer && ImageLayer.image == CurrentImage),
+                 (int)(TransitionImageLayer && TransitionImageLayer.image == CurrentImage),
+                 (int)(LastClockMinute == statusMinute)]];
+            if (StatusLines.count>16) [StatusLines removeObjectAtIndex:0];
+            [[StatusLines componentsJoinedByString:@"\n"] writeToFile:@"/var/mobile/Media/LockWallRotation/aod-status.txt"
+                atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        }
     } @finally {
         Updating = NO;
     }
@@ -463,17 +508,111 @@ static void LWRRefresh(void) {
 }
 
 static void LWRSchedule(void) {
-    [RotationTimer invalidate];
-    RotationTimer = nil;
-    if (!Visible) return;
-    // Poll settings while CoverSheet is visible; align to the next minute boundary.
+    if (!Visible) { LWRStopTimer(); return; }
+    // A dispatch timer is independent of UIKit's run-loop tracking modes.
+    // Never request a device wake: AOD clock updates provide a second trigger.
+    if (!RotationTimer) {
+        RotationTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        if (!RotationTimer) return;
+        dispatch_source_set_event_handler(RotationTimer, ^{ LWRRefresh(); });
+        dispatch_resume(RotationTimer);
+    }
     NSTimeInterval seconds = NSDate.date.timeIntervalSince1970;
     NSTimeInterval delay = MAX(0.05, MIN(5.0, 60.0 - fmod(seconds, 60.0)));
-    RotationTimer = [NSTimer timerWithTimeInterval:delay repeats:NO block:^(__unused NSTimer *timer) {
+    dispatch_source_set_timer(RotationTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay*NSEC_PER_SEC)),
+                              DISPATCH_TIME_FOREVER, 100*NSEC_PER_MSEC);
+}
+static BOOL LWRIsUILocked(void) {
+    // Read-only query; fail closed on SDK/OS variations. Never lock or unlock.
+    Class managerClass = NSClassFromString(@"SBLockScreenManager");
+    SEL shared = NSSelectorFromString(@"sharedInstance");
+    SEL locked = NSSelectorFromString(@"isUILocked");
+    if (!managerClass || ![managerClass respondsToSelector:shared]) return NO;
+    id manager = ((id(*)(id,SEL))objc_msgSend)(managerClass, shared);
+    if (![manager respondsToSelector:locked]) return NO;
+    Method method = class_getInstanceMethod([manager class], locked);
+    if (!method || method_getNumberOfArguments(method)!=2) return NO;
+    char ret[16] = {0}; method_getReturnType(method, ret, sizeof(ret));
+    if (ret[0]!='B' && ret[0]!='c') return NO;
+    return ((BOOL(*)(id,SEL))objc_msgSend)(manager, locked);
+}
+static void LWRClockPulse(UIView *clock) {
+    UIViewController *controller = CoverController ?: LastCoverController;
+    UIView *root = controller.viewIfLoaded;
+    UIWindow *window = clock.window;
+    if (!root || !window || root.window != window || ![clock isDescendantOfView:root] ||
+        ![NSStringFromClass(window.class) isEqualToString:@"SBCoverSheetWindow"] || window.hidden) return;
+    if (!Visible && !LWRIsUILocked()) return;
+    long long minute = (long long)floor(NSDate.date.timeIntervalSince1970/60.0);
+    if (ClockPulseQueued || (minute == LastClockMinute && Visible)) return;
+    LastClockMinute = minute;
+    ClockPulseQueued = YES;
+    __weak UIView *weakClock = clock;
+    // Run after the native clock updates its layout; do not alter clock content.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ClockPulseQueued = NO;
+        UIView *view = weakClock;
+        UIViewController *active = CoverController ?: LastCoverController;
+        UIView *activeRoot = active.viewIfLoaded;
+        if (!view || !activeRoot || !view.window || view.window.hidden ||
+            activeRoot.window != view.window || ![view isDescendantOfView:activeRoot]) return;
+        if (!Visible) {
+            if (!LWRIsUILocked()) return;
+            CoverController = active;
+            ClockRecovered = YES;
+            Visible = YES;
+        }
         LWRRefresh();
-    }];
-    RotationTimer.tolerance = 0.1;
-    [NSRunLoop.mainRunLoop addTimer:RotationTimer forMode:NSRunLoopCommonModes];
+    });
+}
+
+// Only hook clock classes found in the supplied device hierarchy.
+%group LWRDateLayoutHooks
+%hook SBFLockScreenDateView
+- (void)layoutSubviews {
+    %orig;
+    LWRClockPulse((UIView *)self);
+}
+%end
+%end
+%group LWRTimeLayoutHooks
+%hook CSProminentTimeView
+- (void)layoutSubviews {
+    %orig;
+    LWRClockPulse((UIView *)self);
+}
+%end
+%end
+%group LWRDateSetterHooks
+%hook SBFLockScreenDateView
+- (void)setDate:(NSDate *)date {
+    %orig;
+    LWRClockPulse((UIView *)self);
+}
+%end
+%end
+static void LWRInstallClockHooks(void) {
+    static BOOL dateLayout = NO, timeLayout = NO, dateSetter = NO;
+    Class dateClass = NSClassFromString(@"SBFLockScreenDateView");
+    if (dateClass && !dateLayout) {
+        dateLayout=YES;
+        %init(LWRDateLayoutHooks);
+    }
+    if (NSClassFromString(@"CSProminentTimeView") && !timeLayout) {
+        timeLayout=YES;
+        %init(LWRTimeLayoutHooks);
+    }
+    if (dateClass && !dateSetter) {
+        Method m = class_getInstanceMethod(dateClass, NSSelectorFromString(@"setDate:"));
+        if (m && method_getNumberOfArguments(m)==3) {
+            char ret[16]={0}, arg[16]={0};
+            method_getReturnType(m,ret,sizeof(ret)); method_getArgumentType(m,2,arg,sizeof(arg));
+            if (ret[0]=='v' && arg[0]=='@') {
+                dateSetter=YES;
+                %init(LWRDateSetterHooks);
+            }
+        }
+    }
 }
 
 // Install lazily when PosterBoard is actually loaded: avoid a global UIView hook.
@@ -524,6 +663,9 @@ static void LWRInstallReplicaHooks(void) {
 %hook CSCoverSheetViewController
 - (void)viewWillAppear:(BOOL)animated {
     CoverController = (UIViewController *)self;
+    LastCoverController = CoverController;
+    LWRInstallClockHooks();
+    ClockRecovered = NO;
     Visible = YES;
     LWRRefresh();
     %orig;
@@ -536,6 +678,9 @@ static void LWRInstallReplicaHooks(void) {
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     CoverController = (UIViewController *)self;
+    LastCoverController = CoverController;
+    LWRInstallClockHooks();
+    ClockRecovered = NO;
     Visible = YES;
     LWRRefresh();
 }
@@ -543,7 +688,9 @@ static void LWRInstallReplicaHooks(void) {
     %orig;
     if (CoverController == (UIViewController *)self) {
         Visible = NO;
-        [RotationTimer invalidate]; RotationTimer = nil;
+        ClockRecovered = NO;
+        LWRStopTimer();
+        LastClockMinute = -1;
         LWRDetach();
         CoverController = nil;
     }
@@ -567,5 +714,6 @@ static void LWRInstallReplicaHooks(void) {
         LWRPrepare();
         %init;
         LWRInstallReplicaHooks();
+        LWRInstallClockHooks();
     }
 }
