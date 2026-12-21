@@ -1,6 +1,7 @@
 #ifndef LWR_SCHEDULE_H
 #define LWR_SCHEDULE_H
 #include <stddef.h>
+#include <string.h>
 #define LWR_DAY_MINUTES 1440
 #define LWR_DEFAULT_SCHEDULE "08:00,20:00"
 // Strict HH:mm comma list, sorted and deduplicated. -1 means invalid.
@@ -33,5 +34,34 @@ static inline int lwr_latest_slot(const int *times, int count, int now, int *pre
     for (int i=count-1;i>=0;--i) if (times[i]<=now) return i;
     *previous_day=1;
     return count-1;
+}
+// HH:mm, exact local-clock minute.
+static inline int lwr_parse_minute(const char *s) {
+    if (!s || strlen(s)!=5 || s[2]!=':') return -1;
+    for (int i=0;i<5;i++) if (i!=2 && (s[i]<'0'||s[i]>'9')) return -1;
+    int h=(s[0]-'0')*10+s[1]-'0', m=(s[3]-'0')*10+s[4]-'0';
+    return h<24 && m<60 ? h*60+m : -1;
+}
+// Half-open daily range [start,end); identical endpoints mean 24 hours.
+static inline int lwr_range_contains(int start, int end, int minute) {
+    if (start<0 || start>=1440 || end<0 || end>=1440 || minute<0 || minute>=1440) return 0;
+    if (start==end) return 1;
+    return start<end ? (minute>=start && minute<end) : (minute>=start || minute<end);
+}
+static inline int lwr_ranges_overlap(int a, int b, int c, int d) {
+    return lwr_range_contains(a,b,c) || lwr_range_contains(c,d,a);
+}
+// Hold the most recently started wallpaper in a gap.
+static inline int lwr_range_or_last(const int *starts, const int *ends, int count, int now, int *previous_day) {
+    int last=lwr_latest_slot(starts,count,now,previous_day);
+    if(last<0 || !ends) return last;
+    for(int offset=0;offset<count;offset++) {
+        int i=(last-offset+count)%count;
+        if(lwr_range_contains(starts[i],ends[i],now)){
+            *previous_day=starts[i]>now;
+            return i;
+        }
+    }
+    return last;
 }
 #endif
