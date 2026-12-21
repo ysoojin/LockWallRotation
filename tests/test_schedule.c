@@ -22,5 +22,25 @@ int main(void) {
     assert(lwr_parse_schedule("08:00,",times)==-1);
     assert(lwr_parse_schedule("08:0",times)==-1);
     assert(lwr_parse_schedule("",times)==-1);
+    assert(lwr_parse_minute("00:00")==0);
+    assert(lwr_parse_minute("23:59")==1439);
+    assert(lwr_parse_minute("24:00")==-1);
+    assert(lwr_parse_minute("7:00")==-1);
+    assert(lwr_range_contains(480,750,480));
+    assert(!lwr_range_contains(480,750,750));
+    assert(lwr_range_contains(1320,360,0));
+    assert(!lwr_range_contains(1320,360,360));
+    assert(lwr_range_contains(0,0,100));
+    assert(!lwr_ranges_overlap(480,750,750,900));
+    assert(lwr_ranges_overlap(1320,360,0,120));
+    assert(lwr_ranges_overlap(480,750,749,900));
+    assert(lwr_ranges_overlap(0,0,750,900));
+    int starts[]={480,780,1320};
+    int ends[]={600,900,360};
+    assert(lwr_range_or_last(starts,ends,3,660,&prev)==0 && prev==0);
+    assert(lwr_range_or_last(starts,ends,3,780,&prev)==1 && prev==0);
+    assert(lwr_range_or_last(starts,ends,3,60,&prev)==2 && prev==1);
+    assert(lwr_range_or_last(starts,ends,3,420,&prev)==2 && prev==1);
+    assert(lwr_range_or_last(starts,ends,3,480,&prev)==0 && prev==0);
     puts("Schedule tests passed.");
 }
