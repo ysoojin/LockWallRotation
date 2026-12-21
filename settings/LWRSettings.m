@@ -2,6 +2,7 @@
 #import <Preferences/PSListController.h>
 #import <Preferences/PSSpecifier.h>
 #import "LWRTimeList.h"
+#import "LWRPhotoList.h"
 
 static NSString *const Path = @"/var/mobile/Media/LockWallRotation/config.plist";
 static NSString *const PhotoPath = @"/var/mobile/Media/LockWallRotation/Photos";
@@ -37,6 +38,10 @@ static NSString *const PhotoPath = @"/var/mobile/Media/LockWallRotation/Photos";
 - (void)openSchedule {
     LWRTimeListController *controller = [[LWRTimeListController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     [self.navigationController pushViewController:controller animated:YES];
+}
+- (void)openPhotos {
+    LWRPhotoListController *photos = [[LWRPhotoListController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    [self.navigationController pushViewController:photos animated:YES];
 }
 - (void)copyFolder {
     UIPasteboard.generalPasteboard.string = PhotoPath;
