@@ -13,6 +13,8 @@ static NSString * const PhotoFolder = @"/var/mobile/Media/LockWallRotation/Photo
 static __weak UIViewController *CoverController;
 static __weak UIView *ImageHost;
 static NSMapTable<UIView *, NSNumber *> *SuppressedWallpaperViews;
+static NSMapTable<UIView *, NSNumber *> *SuppressedFloatingLayers;
+static BOOL DiagnosticDirty = YES;
 static __weak UIView *LastDiagnosticRoot;
 static BOOL Presenting = NO;
 static NSTimeInterval LastSuppression;
@@ -128,8 +130,17 @@ static BOOL LWRHasForegroundControls(UIView *view, NSUInteger depth) {
     }
     return NO;
 }
+// iOS 17.0 diagnostic: PBUIPosterFloatingLayerReplica is a full-screen
+// portal replica above the clock and the new image. Its name does not end in View.
+static BOOL LWRIsFloatingReplica(UIView *view) {
+    for (Class cls = view.class; cls && cls != UIView.class; cls = class_getSuperclass(cls)) {
+        if ([NSStringFromClass(cls) isEqualToString:@"PBUIPosterFloatingLayerReplica"]) return YES;
+    }
+    return NO;
+}
 static BOOL LWRWallpaperOnlyView(UIView *view, BOOL inCoverTree, BOOL lockWindow) {
     if (!view || view == ImageLayer || [view isKindOfClass:UIControl.class]) return NO;
+    if (inCoverTree && LWRIsFloatingReplica(view)) return !LWRHasForegroundControls(view, 0);
     for (Class cls = view.class; cls && cls != UIView.class; cls = class_getSuperclass(cls)) {
         NSString *n = NSStringFromClass(cls).lowercaseString;
         BOOL cs = [n hasPrefix:@"cs"];
@@ -156,14 +167,37 @@ static void LWRRestoreWallpaperViews(void) {
         }
     }
     [SuppressedWallpaperViews removeAllObjects];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (UIView *view in SuppressedFloatingLayers.keyEnumerator.allObjects) {
+        NSNumber *wasHidden = [SuppressedFloatingLayers objectForKey:view];
+        if (wasHidden && view.layer.hidden) view.layer.hidden = wasHidden.boolValue;
+    }
+    [CATransaction commit];
+    [SuppressedFloatingLayers removeAllObjects];
 }
 static void LWRHideWallpaperTree(UIView *view, UIView *root, BOOL inCoverTree, BOOL lockWindow, NSUInteger depth) {
     if (!view || view == ImageLayer || depth > 24) return;
     inCoverTree = inCoverTree || view == root;
     if (view != root && ![view isKindOfClass:UIWindow.class] && LWRWallpaperOnlyView(view, inCoverTree, lockWindow)) {
+        // Stop the portal's composited foreground as well as normal UIView opacity.
+        // Do this only for the exact replica inside the active CoverSheet.
+        if (inCoverTree && LWRIsFloatingReplica(view)) {
+            if (!SuppressedFloatingLayers) SuppressedFloatingLayers = [NSMapTable weakToStrongObjectsMapTable];
+            if (![SuppressedFloatingLayers objectForKey:view]) {
+                [SuppressedFloatingLayers setObject:@(view.layer.hidden) forKey:view];
+                DiagnosticDirty = YES;
+            }
+            if (!view.layer.hidden) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                view.layer.hidden = YES;
+                [CATransaction commit];
+            }
+        }
         if (!SuppressedWallpaperViews) SuppressedWallpaperViews = [NSMapTable weakToStrongObjectsMapTable];
         if (view.alpha > 0) {
-            [SuppressedWallpaperViews setObject:@(view.alpha) forKey:view];
+            if (![SuppressedWallpaperViews objectForKey:view]) [SuppressedWallpaperViews setObject:@(view.alpha) forKey:view];
             [UIView performWithoutAnimation:^{ view.alpha = 0.0; }];
         }
         return;
@@ -175,9 +209,9 @@ static void LWRHideWallpaperTree(UIView *view, UIView *root, BOOL inCoverTree, B
 static void LWRRecordTree(UIView *view, NSMutableString *output, NSUInteger depth, NSUInteger *count) {
     if (!view || depth>16 || *count>=250) return;
     ++*count;
-    [output appendFormat:@"%*s%@ frame=%@ alpha=%.2f hidden=%d z=%.1f\\n",
+    [output appendFormat:@"%*s%@ frame=%@ alpha=%.2f hidden=%d layerHidden=%d z=%.1f\n",
         (int)(depth*2), "", NSStringFromClass(view.class), NSStringFromCGRect(view.frame),
-        view.alpha, (int)view.hidden, view.layer.zPosition];
+        view.alpha, (int)view.hidden, (int)view.layer.hidden, view.layer.zPosition];
     for (UIView *child in view.subviews) LWRRecordTree(child, output, depth+1, count);
 }
 static void LWRDetach(void) {
@@ -222,14 +256,25 @@ static void LWRPresent(void) {
         BOOL lockWindow = [windowClass containsString:@"coversheet"] || [windowClass containsString:@"lockscreen"];
         // Includes background or floating foreground siblings in the lock-screen
         // window; unrelated windows and non-wallpaper views are not modified.
+        // SpringBoard may reset the replica on the AOD-to-awake transition.
+        // Reassert the known replica immediately at layout, without rescanning.
+        for (UIView *replica in SuppressedFloatingLayers.keyEnumerator.allObjects) {
+            if ([replica isDescendantOfView:root] && !replica.layer.hidden) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                replica.layer.hidden = YES;
+                [CATransaction commit];
+            }
+        }
         NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
         if (LastSuppression == 0 || now - LastSuppression >= 0.25) {
             LastSuppression = now;
             LWRHideWallpaperTree(window, root, NO, lockWindow, 0);
         }
-        if (LastDiagnosticRoot != root) {
+        if (LastDiagnosticRoot != root || DiagnosticDirty) {
+            DiagnosticDirty = NO;
             LastDiagnosticRoot = root;
-            NSMutableString *report = [NSMutableString stringWithString:@"LockWallRotation v0.3.3 wallpaper hierarchy\\n"];
+            NSMutableString *report = [NSMutableString stringWithString:@"LockWallRotation v0.3.4 wallpaper hierarchy\n"];
             NSUInteger count = 0;
             LWRRecordTree(window, report, 0, &count);
             [report writeToFile:@"/var/mobile/Media/LockWallRotation/wallpaper-diagnostic.txt"
