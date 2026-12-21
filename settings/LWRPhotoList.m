@@ -43,7 +43,7 @@ static void LWRPhotoAlert(UIViewController *vc, NSString *message) {
     [alert addAction:[UIAlertAction actionWithTitle:@"확인" style:UIAlertActionStyleCancel handler:nil]];
     [vc presentViewController:alert animated:YES completion:nil];
 }
-static NSString *LWRImportURL(NSURL *url) {
+NSString *LWRImportPhotoURL(NSURL *url) {
     if (!url) return nil;
     UIImage *image = LWRImageAtURL(url, 3000);
     if (!image) return nil;
@@ -121,7 +121,7 @@ static NSString *LWRImportURL(NSURL *url) {
         dispatch_group_enter(group);
         [result.itemProvider loadFileRepresentationForTypeIdentifier:@"public.image" completionHandler:^(NSURL *url, NSError *error) {
             @autoreleasepool {
-                NSString *name = error ? nil : LWRImportURL(url);
+                NSString *name = error ? nil : LWRImportPhotoURL(url);
                 if (name) @synchronized(imported) { [imported addObject:name]; }
             }
             dispatch_group_leave(group);
