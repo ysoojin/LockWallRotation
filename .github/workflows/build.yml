@@ -21,9 +21,25 @@ jobs:
         run: |
           make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
           ls -l packages
-          for package in packages/*.deb; do dpkg-deb -I "$package"; test "$(dpkg-deb -f "$package" Architecture)" = iphoneos-arm64e; done
       - uses: actions/upload-artifact@v4
         with:
           name: LockWallRotation-RootHide
           path: packages/*.deb
           if-no-files-found: error
+  verify:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: LockWallRotation-RootHide
+          path: packages
+      - name: Verify RootHide DEB
+        run: |
+          set -euo pipefail
+          for package in packages/*.deb; do
+            test -f "$package"
+            dpkg-deb -I "$package"
+            test "$(dpkg-deb -f "$package" Architecture)" = iphoneos-arm64e
+            dpkg-deb -c "$package"
+          done
