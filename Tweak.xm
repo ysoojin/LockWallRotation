@@ -1,6 +1,8 @@
 #import <UIKit/UIKit.h>
 #import <ImageIO/ImageIO.h>
 #import <dlfcn.h>
+#import <objc/runtime.h>
+#import <QuartzCore/QuartzCore.h>
 #include <math.h>
 #include <stdlib.h>
 #import "Rotation.h"
@@ -10,6 +12,10 @@ static NSString * const Config = @"/var/mobile/Media/LockWallRotation/config.pli
 static NSString * const PhotoFolder = @"/var/mobile/Media/LockWallRotation/Photos";
 static __weak UIViewController *CoverController;
 static __weak UIView *ImageHost;
+static NSMapTable<UIView *, NSNumber *> *SuppressedWallpaperViews;
+static __weak UIView *LastDiagnosticRoot;
+static BOOL Presenting = NO;
+static NSTimeInterval LastSuppression;
 static UIImageView *ImageLayer;
 static UIImage *CurrentImage;
 static NSString *CurrentPath;
@@ -89,42 +95,133 @@ static UIImage *LWRDecode(NSString *path) {
     return result;
 }
 
-// Only use a lock-screen-specific wallpaper view if one is present in CoverSheet.
-// A direct background child is safer than modifying any shared wallpaper controller.
-static UIView *LWRWallpaperHost(UIView *root) {
-    for (UIView *child in root.subviews) {
-        if (child == ImageLayer) continue;
-        if ([NSStringFromClass(child.class) isEqualToString:@"CSWallpaperView"]) return child;
+// Keep only the replacement image visible, not the system's separate wallpaper
+// background/foreground layers. Never change shared wallpaper files or UI controls.
+static BOOL LWRHasForegroundControls(UIView *view, NSUInteger depth) {
+    if (depth > 16) return YES; // unknown complex hierarchy: do not hide it.
+    if ([view isKindOfClass:UIControl.class] || [view isKindOfClass:UILabel.class] ||
+        [view isKindOfClass:UITextView.class] || [view isKindOfClass:UITextField.class]) return YES;
+    NSString *name = NSStringFromClass(view.class).lowercaseString;
+    for (NSString *part in @[@"notification", @"quickaction", @"passcode", @"dateview",
+                              @"clock", @"widget", @"legibility", @"mediacontrol", @"statusbar",
+                              @"affordance", @"camera", @"authentication"]) {
+        if ([name containsString:part]) return YES;
     }
-    return root;
+    for (UIView *child in view.subviews) {
+        if (child != ImageLayer && LWRHasForegroundControls(child, depth+1)) return YES;
+    }
+    return NO;
 }
-
+static BOOL LWRWallpaperOnlyView(UIView *view, BOOL inCoverTree, BOOL lockWindow) {
+    if (!view || view == ImageLayer || [view isKindOfClass:UIControl.class]) return NO;
+    for (Class cls = view.class; cls && cls != UIView.class; cls = class_getSuperclass(cls)) {
+        NSString *n = NSStringFromClass(cls).lowercaseString;
+        BOOL cs = [n hasPrefix:@"cs"];
+        BOOL sb = [n hasPrefix:@"sb"];
+        BOOL poster = [n hasPrefix:@"pr"] || [n hasPrefix:@"pbui"];
+        BOOL wallpaper = [n containsString:@"wallpaper"] && [n containsString:@"view"];
+        BOOL posterVisual = poster && [n containsString:@"poster"] && [n containsString:@"view"] &&
+            ([n containsString:@"foreground"] || [n containsString:@"floating"] || [n containsString:@"background"]);
+        if (!(cs && wallpaper) && !((inCoverTree || lockWindow) && ((sb && wallpaper) || posterVisual))) continue;
+        for (NSString *part in @[@"button", @"control", @"picker", @"preview", @"editing", @"configuration",
+                                  @"vibrant", @"legibility", @"effect", @"transition", @"containercontroller"]) {
+            if ([n containsString:part]) return NO;
+        }
+        return !LWRHasForegroundControls(view, 0);
+    }
+    return NO;
+}
+static void LWRRestoreWallpaperViews(void) {
+    for (UIView *view in SuppressedWallpaperViews.keyEnumerator.allObjects) {
+        NSNumber *alpha = [SuppressedWallpaperViews objectForKey:view];
+        // Only revert a value that we actually suppressed.
+        if (alpha && view.alpha == 0.0) {
+            [UIView performWithoutAnimation:^{ view.alpha = alpha.doubleValue; }];
+        }
+    }
+    [SuppressedWallpaperViews removeAllObjects];
+}
+static void LWRHideWallpaperTree(UIView *view, UIView *root, BOOL inCoverTree, BOOL lockWindow, NSUInteger depth) {
+    if (!view || view == ImageLayer || depth > 24) return;
+    inCoverTree = inCoverTree || view == root;
+    if (view != root && ![view isKindOfClass:UIWindow.class] && LWRWallpaperOnlyView(view, inCoverTree, lockWindow)) {
+        if (!SuppressedWallpaperViews) SuppressedWallpaperViews = [NSMapTable weakToStrongObjectsMapTable];
+        if (view.alpha > 0) {
+            [SuppressedWallpaperViews setObject:@(view.alpha) forKey:view];
+            [UIView performWithoutAnimation:^{ view.alpha = 0.0; }];
+        }
+        return;
+    }
+    for (UIView *child in view.subviews) LWRHideWallpaperTree(child, root, inCoverTree, lockWindow, depth+1);
+}
+// Diagnostic intentionally contains class names, geometry and opacity only.
+// No image content, lock-screen text, notifications or identifiers.
+static void LWRRecordTree(UIView *view, NSMutableString *output, NSUInteger depth, NSUInteger *count) {
+    if (!view || depth>16 || *count>=250) return;
+    ++*count;
+    [output appendFormat:@"%*s%@ frame=%@ alpha=%.2f hidden=%d z=%.1f\\n",
+        (int)(depth*2), "", NSStringFromClass(view.class), NSStringFromCGRect(view.frame),
+        view.alpha, (int)view.hidden, view.layer.zPosition];
+    for (UIView *child in view.subviews) LWRRecordTree(child, output, depth+1, count);
+}
 static void LWRDetach(void) {
     [ImageLayer removeFromSuperview];
     ImageLayer = nil;
     ImageHost = nil;
+    LWRRestoreWallpaperViews();
+    LastSuppression = 0;
 }
-
 static void LWRPresent(void) {
-    UIView *root = CoverController.viewIfLoaded;
-    if (!Visible || !root.window || !Enabled || !CurrentImage) { LWRDetach(); return; }
-    UIView *host = LWRWallpaperHost(root);
-    if (ImageHost != host || ImageLayer.superview != host) {
-        LWRDetach();
-        ImageLayer = [[UIImageView alloc] initWithFrame:host.bounds];
-        ImageLayer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        ImageLayer.contentMode = UIViewContentModeScaleAspectFill;
-        ImageLayer.clipsToBounds = YES;
-        ImageLayer.userInteractionEnabled = NO;
-        ImageLayer.isAccessibilityElement = NO;
-        ImageLayer.accessibilityElementsHidden = YES;
-        ImageHost = host;
-        // Keep the view below all CoverSheet foreground controls.
-        if (host == root) [host insertSubview:ImageLayer atIndex:0];
-        else [host addSubview:ImageLayer];
+    if (Presenting) return;
+    Presenting = YES;
+    @try {
+        UIView *root = CoverController.viewIfLoaded;
+        UIWindow *window = root.window;
+        if (!Visible || !window || !Enabled || !CurrentImage) { LWRDetach(); return; }
+        if (ImageHost != root || ImageLayer.superview != root) {
+            LWRDetach();
+            ImageLayer = [[UIImageView alloc] initWithFrame:root.bounds];
+            ImageLayer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            ImageLayer.contentMode = UIViewContentModeScaleAspectFill;
+            ImageLayer.clipsToBounds = YES;
+            ImageLayer.opaque = YES;
+            ImageLayer.backgroundColor = UIColor.blackColor;
+            ImageLayer.userInteractionEnabled = NO;
+            ImageLayer.isAccessibilityElement = NO;
+            ImageLayer.accessibilityElementsHidden = YES;
+            ImageHost = root;
+            // Above background-only siblings, but below the first detected
+            // foreground control container. Avoid raising the image over controls.
+            NSArray<UIView *> *children = root.subviews;
+            NSUInteger insertion = 0;
+            for (NSUInteger i=0; i<children.count; ++i) {
+                if (LWRHasForegroundControls(children[i], 0)) { insertion = i; break; }
+                if (LWRWallpaperOnlyView(children[i], YES, YES)) insertion = i+1;
+            }
+            [root insertSubview:ImageLayer atIndex:insertion];
+        }
+        ImageLayer.frame = root.bounds;
+        if (ImageLayer.image != CurrentImage) ImageLayer.image = CurrentImage;
+        NSString *windowClass = NSStringFromClass(window.class).lowercaseString;
+        BOOL lockWindow = [windowClass containsString:@"coversheet"] || [windowClass containsString:@"lockscreen"];
+        // Includes background or floating foreground siblings in the lock-screen
+        // window; unrelated windows and non-wallpaper views are not modified.
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        if (LastSuppression == 0 || now - LastSuppression >= 0.25) {
+            LastSuppression = now;
+            LWRHideWallpaperTree(window, root, NO, lockWindow, 0);
+        }
+        if (LastDiagnosticRoot != root) {
+            LastDiagnosticRoot = root;
+            NSMutableString *report = [NSMutableString stringWithString:@"LockWallRotation v0.3.1 wallpaper hierarchy\\n"];
+            NSUInteger count = 0;
+            LWRRecordTree(window, report, 0, &count);
+            [report writeToFile:@"/var/mobile/Media/LockWallRotation/wallpaper-diagnostic.txt"
+                     atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        }
+    } @finally {
+        Presenting = NO;
     }
-    ImageLayer.frame = host.bounds;
-    if (ImageLayer.image != CurrentImage) ImageLayer.image = CurrentImage;
 }
 
 // Each selected time starts a daily range ending at the next selected time.
