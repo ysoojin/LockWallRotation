@@ -33,6 +33,12 @@ static UIImageView *ImageLayer;
 static UIImageView *TransitionImageLayer;
 static UIImage *CurrentImage;
 static NSString *CurrentPath;
+static UIImage *PreparedImage;
+static NSString *PreparedPath, *PreparedSlotKey;
+static BOOL PendingPresentationCommit = NO;
+static void LWRClearPrepared(void) {
+    PreparedImage = nil; PreparedPath = nil; PreparedSlotKey = nil;
+}
 static dispatch_source_t RotationTimer;
 static int ScheduleTimes[LWR_DAY_MINUTES];
 static int ScheduleEnds[LWR_DAY_MINUTES];
@@ -64,6 +70,7 @@ static void LWRReadSettings(void) {
         ScheduleCount = lwr_parse_schedule([raw UTF8String], ScheduleTimes);
         ScheduleText = [raw copy];
         LastSlotKey = nil;
+        LWRClearPrepared();
         RetryAfter = 0;
     }
     if (ScheduleCount <= 0) { Enabled = NO; return; }
@@ -72,6 +79,7 @@ static void LWRReadSettings(void) {
     if (![SlotEnds isEqual:endMap]) {
         SlotEnds = [endMap copy];
         LastSlotKey = nil;
+        LWRClearPrepared();
         RetryAfter = 0;
     }
     for (int i=0; i<ScheduleCount; ++i) {
@@ -86,10 +94,13 @@ static void LWRReadSettings(void) {
     if (![SlotPhotos isEqual:mapping]) {
         SlotPhotos = [mapping copy];
         LastSlotKey = nil;
+        LWRClearPrepared();
         RetryAfter = 0;
     }
     id mode = settings[@"Mode"];
-    RandomOrder = !([mode isKindOfClass:NSString.class] && [mode isEqualToString:@"sequential"]);
+    BOOL random = !([mode isKindOfClass:NSString.class] && [mode isEqualToString:@"sequential"]);
+    if (random != RandomOrder) LWRClearPrepared();
+    RandomOrder = random;
 }
 
 static NSArray<NSString *> *LWRPaths(void) {
@@ -287,6 +298,20 @@ static UIView *LWRFindTransitionBackground(UIView *view, UIView *root, NSUIntege
     }
     return nil;
 }
+// Set the predecoded bitmap directly in the same Core Animation transaction,
+// instead of relying on a later UIKit display pass.
+static void LWRSetImageImmediately(UIImageView *view, UIImage *image) {
+    if (!view || !image || view.image == image) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    view.image = image;
+    if (image.CGImage) {
+        view.layer.contentsGravity = kCAGravityResizeAspectFill;
+        view.layer.contents = (__bridge id)image.CGImage;
+    }
+    [CATransaction commit];
+    PendingPresentationCommit = YES;
+}
 static void LWRUpdateTransitionBackground(UIWindow *window, UIView *root) {
     NSString *name = NSStringFromClass(window.class);
     if (![name isEqualToString:@"SBCoverSheetWindow"]) return;
@@ -302,19 +327,12 @@ static void LWRUpdateTransitionBackground(UIWindow *window, UIView *root) {
         TransitionImageLayer.backgroundColor = UIColor.blackColor;
         TransitionImageLayer.userInteractionEnabled = NO;
         TransitionImageLayer.accessibilityElementsHidden = YES;
-        TransitionImageLayer.image = CurrentImage;
+        LWRSetImageImmediately(TransitionImageLayer, CurrentImage);
         [background addSubview:TransitionImageLayer];
         DiagnosticDirty = YES;
     }
     TransitionImageLayer.frame = background.bounds;
-    if (TransitionImageLayer.image != CurrentImage) {
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        TransitionImageLayer.image = CurrentImage;
-        [TransitionImageLayer setNeedsDisplay];
-        [TransitionImageLayer.layer setNeedsDisplay];
-        [CATransaction commit];
-    }
+    LWRSetImageImmediately(TransitionImageLayer, CurrentImage);
     if (background.subviews.lastObject != TransitionImageLayer) [background bringSubviewToFront:TransitionImageLayer];
 }
 static void LWRDetach(void) {
@@ -358,14 +376,7 @@ static void LWRPresent(void) {
             [root insertSubview:ImageLayer atIndex:insertion];
         }
         ImageLayer.frame = root.bounds;
-        if (ImageLayer.image != CurrentImage) {
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            ImageLayer.image = CurrentImage;
-            [ImageLayer setNeedsDisplay];
-            [ImageLayer.layer setNeedsDisplay];
-            [CATransaction commit];
-        }
+        LWRSetImageImmediately(ImageLayer, CurrentImage);
         if (!window) {
             LWRHideWallpaperTree(root, root, YES, NO, 0);
             return;
@@ -407,7 +418,7 @@ static void LWRPresent(void) {
         if (LastDiagnosticRoot != root || DiagnosticDirty) {
             DiagnosticDirty = NO;
             LastDiagnosticRoot = root;
-            NSMutableString *report = [NSMutableString stringWithString:@"LockWallRotation v0.3.7 wallpaper hierarchy\n"];
+            NSMutableString *report = [NSMutableString stringWithString:@"LockWallRotation v0.3.8 wallpaper hierarchy\n"];
             NSUInteger count = 0;
             LWRRecordTree(window, report, 0, &count);
             [report writeToFile:@"/var/mobile/Media/LockWallRotation/wallpaper-diagnostic.txt"
@@ -433,6 +444,57 @@ static NSString *LWRSlotKey(NSDate *now, int *minute) {
     return [NSString stringWithFormat:@"%04ld-%02ld-%02ld/%04d", (long)date.year, (long)date.month, (long)date.day, ScheduleTimes[slot]];
 }
 
+static UIImage *LWRSelectImage(int minute, NSString **outPath) {
+    NSArray<NSString *> *paths = LWRPaths();
+    NSUInteger idx = CurrentPath ? [paths indexOfObject:CurrentPath] : NSNotFound;
+    size_t next = lwr_next(paths.count, idx == NSNotFound ? SIZE_MAX : idx, RandomOrder, arc4random());
+    UIImage *image = nil;
+    NSString *path = nil;
+    // An explicit per-time assignment takes priority over global rotation.
+    NSString *timeLabel = [NSString stringWithFormat:@"%02d:%02d", minute/60, minute%60];
+    id fixed = SlotPhotos[timeLabel];
+    if ([fixed isKindOfClass:NSString.class] && [fixed length] && [[fixed lastPathComponent] isEqual:fixed]) {
+        NSString *candidate = [PhotoFolder stringByAppendingPathComponent:fixed];
+        if ([paths containsObject:candidate]) {
+            image = LWRDecode(candidate);
+            if (image) path = candidate;
+        }
+    }
+    // If automatic selection (or assigned file missing), try the rotation pool.
+    for (NSUInteger attempt=0; !image && next != SIZE_MAX && attempt<paths.count; ++attempt) {
+        NSUInteger i = (next + attempt) % paths.count;
+        path = paths[i];
+        image = LWRDecode(path);
+        if (image) break;
+    }
+    if (outPath) *outPath = image ? path : nil;
+    return image;
+}
+static void LWRPrefetchNext(void) {
+    if (!Enabled || !CurrentImage || !LastSlotKey) return;
+    // Prepare only the immediately upcoming slot, never show it early.
+    int minute = -1;
+    NSDate *now = NSDate.date;
+    NSTimeInterval seconds = now.timeIntervalSince1970;
+    NSDate *nextMinute = [NSDate dateWithTimeIntervalSince1970:(floor(seconds/60.0)+1.0)*60.0+0.05];
+    NSString *key = LWRSlotKey(nextMinute, &minute);
+    if (!key || [key compare:LastSlotKey] != NSOrderedDescending) return;
+    if ([key isEqualToString:PreparedSlotKey]) return;
+    LWRClearPrepared();
+    NSString *path = nil;
+    UIImage *image = LWRSelectImage(minute, &path);
+    PreparedSlotKey = key; // even on a bad file, retry at the actual boundary
+    if (image && path) {
+        PreparedImage = image;
+        PreparedPath = path;
+    }
+}
+static void LWRCommitPendingPresentation(void) {
+    // Called only from a top-level main-queue timer/block, not inside layout.
+    if (!PendingPresentationCommit) return;
+    PendingPresentationCommit = NO;
+    [CATransaction flush];
+}
 static void LWRSchedule(void);
 static void LWRStopTimer(void) {
     if (RotationTimer) { dispatch_source_cancel(RotationTimer); RotationTimer = nil; }
@@ -445,6 +507,7 @@ static void LWRRefresh(void) {
         LWRStopTimer(); LWRDetach(); return;
     }
     Updating = YES;
+    BOOL changedSlot = NO;
     @try {
         LWRReadSettings();
         NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
@@ -452,34 +515,24 @@ static void LWRRefresh(void) {
         NSString *slotKey = Enabled ? LWRSlotKey(NSDate.date, &minute) : nil;
         if (!Enabled || !slotKey) {
             CurrentImage = nil; CurrentPath = nil; LastSlotKey = nil; RetryAfter = 0;
+            LWRClearPrepared();
             LWRDetach();
         } else if ((!LastSlotKey || [slotKey compare:LastSlotKey] == NSOrderedDescending || !CurrentImage) && now >= RetryAfter) {
-            NSArray<NSString *> *paths = LWRPaths();
-            NSUInteger idx = CurrentPath ? [paths indexOfObject:CurrentPath] : NSNotFound;
-            size_t next = lwr_next(paths.count, idx == NSNotFound ? SIZE_MAX : idx, RandomOrder, arc4random());
             UIImage *image = nil;
             NSString *path = nil;
-            // An explicit per-time assignment takes priority over global rotation.
-            NSString *timeLabel = [NSString stringWithFormat:@"%02d:%02d", minute/60, minute%60];
-            id fixed = SlotPhotos[timeLabel];
-            if ([fixed isKindOfClass:NSString.class] && [fixed length] && [[fixed lastPathComponent] isEqual:fixed]) {
-                NSString *candidate = [PhotoFolder stringByAppendingPathComponent:fixed];
-                if ([paths containsObject:candidate]) {
-                    image = LWRDecode(candidate);
-                    if (image) path = candidate;
-                }
+            if ([PreparedSlotKey isEqualToString:slotKey] && PreparedImage &&
+                [NSFileManager.defaultManager fileExistsAtPath:PreparedPath]) {
+                image = PreparedImage;
+                path = PreparedPath;
+            } else {
+                image = LWRSelectImage(minute, &path);
             }
-            // If automatic selection (or assigned file missing), try the rotation pool.
-            for (NSUInteger attempt=0; !image && next != SIZE_MAX && attempt<paths.count; ++attempt) {
-                NSUInteger i = (next + attempt) % paths.count;
-                path = paths[i];
-                image = LWRDecode(path);
-                if (image) break;
-            }
+            LWRClearPrepared();
             if (image) {
                 CurrentImage = image;
                 CurrentPath = path;
                 LastSlotKey = slotKey;
+                changedSlot = YES;
                 RetryAfter = 0;
             } else {
                 // Do not hammer the image decoder if the photo folder is empty or corrupt.
@@ -487,6 +540,8 @@ static void LWRRefresh(void) {
             }
         }
         LWRPresent();
+        if (PendingPresentationCommit) dispatch_async(dispatch_get_main_queue(), ^{ LWRCommitPendingPresentation(); });
+        if (!changedSlot) LWRPrefetchNext();
         // Bounded status log, no photos/filenames or notification content.
         long long statusMinute = (long long)floor(NSDate.date.timeIntervalSince1970/60.0);
         if (statusMinute != LastStatusMinute) {
@@ -514,7 +569,7 @@ static void LWRSchedule(void) {
     if (!RotationTimer) {
         RotationTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
         if (!RotationTimer) return;
-        dispatch_source_set_event_handler(RotationTimer, ^{ LWRRefresh(); });
+        dispatch_source_set_event_handler(RotationTimer, ^{ LWRRefresh(); LWRCommitPendingPresentation(); });
         dispatch_resume(RotationTimer);
     }
     NSTimeInterval seconds = NSDate.date.timeIntervalSince1970;
@@ -566,10 +621,22 @@ static void LWRClockPulse(UIView *clock) {
     });
 }
 
+// At the minute boundary, present the prepared image before native clock drawing.
+// Do not use future clock dates for eligibility; the actual wall clock is authoritative.
+static void LWRClockPreflight(UIView *clock) {
+    if (![NSThread isMainThread] || Updating || Presenting || !Visible || !Enabled || !PreparedImage) return;
+    UIView *root = CoverController.viewIfLoaded;
+    if (!root || !clock.window || root.window != clock.window || ![clock isDescendantOfView:root]) return;
+    int minute = -1;
+    NSString *key = LWRSlotKey(NSDate.date, &minute);
+    if (key && [key isEqualToString:PreparedSlotKey] && ![key isEqualToString:LastSlotKey]) LWRRefresh();
+}
+
 // Only hook clock classes found in the supplied device hierarchy.
 %group LWRDateLayoutHooks
 %hook SBFLockScreenDateView
 - (void)layoutSubviews {
+    LWRClockPreflight((UIView *)self);
     %orig;
     LWRClockPulse((UIView *)self);
 }
@@ -578,6 +645,7 @@ static void LWRClockPulse(UIView *clock) {
 %group LWRTimeLayoutHooks
 %hook CSProminentTimeView
 - (void)layoutSubviews {
+    LWRClockPreflight((UIView *)self);
     %orig;
     LWRClockPulse((UIView *)self);
 }
@@ -586,6 +654,7 @@ static void LWRClockPulse(UIView *clock) {
 %group LWRDateSetterHooks
 %hook SBFLockScreenDateView
 - (void)setDate:(NSDate *)date {
+    LWRClockPreflight((UIView *)self);
     %orig;
     LWRClockPulse((UIView *)self);
 }
