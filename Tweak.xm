@@ -15,6 +15,8 @@ static __weak UIView *ImageHost;
 static NSMapTable<UIView *, NSNumber *> *SuppressedWallpaperViews;
 static NSMapTable<UIView *, NSNumber *> *SuppressedFloatingLayers;
 static BOOL DiagnosticDirty = YES;
+static BOOL ReplicaGuard = NO;
+static void LWRInstallReplicaHooks(void);
 static __weak UIView *LastDiagnosticRoot;
 static BOOL Presenting = NO;
 static NSTimeInterval LastSuppression;
@@ -138,6 +140,65 @@ static BOOL LWRIsFloatingReplica(UIView *view) {
     }
     return NO;
 }
+// Only guard the diagnosed private class inside our active lock-screen view.
+static BOOL LWRReplicaIsScoped(UIView *view) {
+    UIView *root = CoverController.viewIfLoaded;
+    return !ReplicaGuard && Visible && Enabled && CurrentImage && root &&
+        root == ImageHost && ImageLayer.superview == root &&
+        [view isDescendantOfView:root] && LWRIsFloatingReplica(view);
+}
+static void LWRHideLayer(UIView *view) {
+    if (!SuppressedFloatingLayers) SuppressedFloatingLayers = [NSMapTable weakToStrongObjectsMapTable];
+    if (![SuppressedFloatingLayers objectForKey:view]) {
+        [SuppressedFloatingLayers setObject:@(view.layer.hidden) forKey:view];
+        DiagnosticDirty = YES;
+    }
+    if (!view.layer.hidden) view.layer.hidden = YES;
+}
+static void LWRProtectReplica(UIView *view) {
+    if (!LWRReplicaIsScoped(view)) return;
+    LWRInstallReplicaHooks();
+    ReplicaGuard = YES;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    @try {
+        LWRHideLayer(view);
+        // The actual old wallpaper is the portal immediately inside the replica.
+        // Keeping its layer hidden also covers direct changes to the parent layer.
+        for (UIView *child in view.subviews) {
+            if ([NSStringFromClass(child.class) isEqualToString:@"_UIPortalView"]) LWRHideLayer(child);
+        }
+        if (!SuppressedWallpaperViews) SuppressedWallpaperViews = [NSMapTable weakToStrongObjectsMapTable];
+        if (![SuppressedWallpaperViews objectForKey:view])
+            [SuppressedWallpaperViews setObject:@(view.alpha) forKey:view];
+        if (view.alpha != 0.0) [UIView performWithoutAnimation:^{ view.alpha = 0.0; }];
+    } @finally {
+        [CATransaction commit];
+        ReplicaGuard = NO;
+    }
+}
+static void LWRRestoreReplicaOutsideCover(UIView *view) {
+    if (ReplicaGuard || LWRReplicaIsScoped(view)) return;
+    ReplicaGuard = YES;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    @try {
+        NSNumber *alpha = [SuppressedWallpaperViews objectForKey:view];
+        if (alpha && view.alpha == 0.0) view.alpha = alpha.doubleValue;
+        [SuppressedWallpaperViews removeObjectForKey:view];
+        NSNumber *hidden = [SuppressedFloatingLayers objectForKey:view];
+        if (hidden && view.layer.hidden) view.layer.hidden = hidden.boolValue;
+        [SuppressedFloatingLayers removeObjectForKey:view];
+        for (UIView *child in view.subviews) {
+            NSNumber *childHidden = [SuppressedFloatingLayers objectForKey:child];
+            if (childHidden && child.layer.hidden) child.layer.hidden = childHidden.boolValue;
+            [SuppressedFloatingLayers removeObjectForKey:child];
+        }
+    } @finally {
+        [CATransaction commit];
+        ReplicaGuard = NO;
+    }
+}
 static BOOL LWRWallpaperOnlyView(UIView *view, BOOL inCoverTree, BOOL lockWindow) {
     if (!view || view == ImageLayer || [view isKindOfClass:UIControl.class]) return NO;
     if (inCoverTree && LWRIsFloatingReplica(view)) return !LWRHasForegroundControls(view, 0);
@@ -180,20 +241,9 @@ static void LWRHideWallpaperTree(UIView *view, UIView *root, BOOL inCoverTree, B
     if (!view || view == ImageLayer || depth > 24) return;
     inCoverTree = inCoverTree || view == root;
     if (view != root && ![view isKindOfClass:UIWindow.class] && LWRWallpaperOnlyView(view, inCoverTree, lockWindow)) {
-        // Stop the portal's composited foreground as well as normal UIView opacity.
-        // Do this only for the exact replica inside the active CoverSheet.
         if (inCoverTree && LWRIsFloatingReplica(view)) {
-            if (!SuppressedFloatingLayers) SuppressedFloatingLayers = [NSMapTable weakToStrongObjectsMapTable];
-            if (![SuppressedFloatingLayers objectForKey:view]) {
-                [SuppressedFloatingLayers setObject:@(view.layer.hidden) forKey:view];
-                DiagnosticDirty = YES;
-            }
-            if (!view.layer.hidden) {
-                [CATransaction begin];
-                [CATransaction setDisableActions:YES];
-                view.layer.hidden = YES;
-                [CATransaction commit];
-            }
+            LWRProtectReplica(view);
+            return;
         }
         if (!SuppressedWallpaperViews) SuppressedWallpaperViews = [NSMapTable weakToStrongObjectsMapTable];
         if (view.alpha > 0) {
@@ -227,7 +277,9 @@ static void LWRPresent(void) {
     @try {
         UIView *root = CoverController.viewIfLoaded;
         UIWindow *window = root.window;
-        if (!Visible || !window || !Enabled || !CurrentImage) { LWRDetach(); return; }
+        if (!Visible || !Enabled || !CurrentImage) { LWRDetach(); return; }
+        // A temporary missing window during AOD transition must not tear down the image.
+        if (!root || !window) return;
         if (ImageHost != root || ImageLayer.superview != root) {
             LWRDetach();
             ImageLayer = [[UIImageView alloc] initWithFrame:root.bounds];
@@ -259,7 +311,21 @@ static void LWRPresent(void) {
         // SpringBoard may reset the replica on the AOD-to-awake transition.
         // Reassert the known replica immediately at layout, without rescanning.
         for (UIView *replica in SuppressedFloatingLayers.keyEnumerator.allObjects) {
-            if ([replica isDescendantOfView:root] && !replica.layer.hidden) {
+            if (LWRIsFloatingReplica(replica)) {
+                if (LWRReplicaIsScoped(replica)) LWRProtectReplica(replica);
+                else LWRRestoreReplicaOutsideCover(replica);
+                continue;
+            }
+            if (!LWRReplicaIsScoped(replica.superview)) {
+                NSNumber *hidden = [SuppressedFloatingLayers objectForKey:replica];
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                if (hidden && replica.layer.hidden) replica.layer.hidden = hidden.boolValue;
+                [CATransaction commit];
+                [SuppressedFloatingLayers removeObjectForKey:replica];
+                continue;
+            }
+            if (!replica.layer.hidden) {
                 [CATransaction begin];
                 [CATransaction setDisableActions:YES];
                 replica.layer.hidden = YES;
@@ -274,7 +340,7 @@ static void LWRPresent(void) {
         if (LastDiagnosticRoot != root || DiagnosticDirty) {
             DiagnosticDirty = NO;
             LastDiagnosticRoot = root;
-            NSMutableString *report = [NSMutableString stringWithString:@"LockWallRotation v0.3.4 wallpaper hierarchy\n"];
+            NSMutableString *report = [NSMutableString stringWithString:@"LockWallRotation v0.3.5 wallpaper hierarchy\n"];
             NSUInteger count = 0;
             LWRRecordTree(window, report, 0, &count);
             [report writeToFile:@"/var/mobile/Media/LockWallRotation/wallpaper-diagnostic.txt"
@@ -366,7 +432,58 @@ static void LWRSchedule(void) {
     [NSRunLoop.mainRunLoop addTimer:RotationTimer forMode:NSRunLoopCommonModes];
 }
 
+// Install lazily when PosterBoard is actually loaded: avoid a global UIView hook.
+%group LWRReplicaHooks
+%hook PBUIPosterFloatingLayerReplica
+- (void)setAlpha:(CGFloat)alpha {
+    UIView *view = (UIView *)self;
+    if (!LWRReplicaIsScoped(view)) { %orig; return; }
+    LWRProtectReplica(view);
+    [SuppressedWallpaperViews setObject:@(alpha) forKey:view];
+    ReplicaGuard = YES;
+    @try { %orig(0.0); } @finally { ReplicaGuard = NO; }
+}
+- (void)setHidden:(BOOL)hidden {
+    UIView *view = (UIView *)self;
+    if (!LWRReplicaIsScoped(view)) { %orig; return; }
+    LWRProtectReplica(view);
+    [SuppressedFloatingLayers setObject:@(hidden) forKey:view];
+    ReplicaGuard = YES;
+    @try { %orig(YES); } @finally { ReplicaGuard = NO; }
+}
+- (void)layoutSubviews {
+    %orig;
+    LWRProtectReplica((UIView *)self);
+}
+- (void)didMoveToWindow {
+    %orig;
+    UIView *view = (UIView *)self;
+    if (LWRReplicaIsScoped(view)) LWRProtectReplica(view);
+    else LWRRestoreReplicaOutsideCover(view);
+}
+- (void)didMoveToSuperview {
+    %orig;
+    UIView *view = (UIView *)self;
+    if (LWRReplicaIsScoped(view)) LWRProtectReplica(view);
+    else LWRRestoreReplicaOutsideCover(view);
+}
+%end
+%end
+
+static void LWRInstallReplicaHooks(void) {
+    static BOOL installed = NO;
+    if (installed || !NSClassFromString(@"PBUIPosterFloatingLayerReplica")) return;
+    installed = YES;
+    %init(LWRReplicaHooks);
+}
+
 %hook CSCoverSheetViewController
+- (void)viewWillAppear:(BOOL)animated {
+    %orig;
+    CoverController = (UIViewController *)self;
+    Visible = YES;
+    LWRRefresh();
+}
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     CoverController = (UIViewController *)self;
@@ -400,5 +517,6 @@ static void LWRSchedule(void) {
         }
         LWRPrepare();
         %init;
+        LWRInstallReplicaHooks();
     }
 }
