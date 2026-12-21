@@ -30,7 +30,7 @@
 			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>label</key>
-			<string>변경 시각 설정 (24시간제)</string>
+			<string>배경화면 예약 (시·분 선택)</string>
 			<key>action</key>
 			<string>openSchedule</string>
 		</dict>
@@ -66,7 +66,15 @@
 			<key>label</key>
 			<string>배경화면 사진</string>
 			<key>footerText</key>
-			<string>Filza에서 사진 폴더에 이미지를 넣으세요. 순차 모드는 파일 이름순으로 표시합니다.</string>
+			<string>사진 앱에서 직접 추가하거나 Filza를 사용하세요. 예약별 사진을 지정하지 않으면 변경 순서에 따라 자동 선택합니다.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>배경화면 관리 / 사진 추가</string>
+			<key>action</key>
+			<string>openPhotos</string>
 		</dict>
 		<dict>
 			<key>cell</key>
