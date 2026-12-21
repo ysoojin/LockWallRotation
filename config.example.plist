@@ -8,5 +8,7 @@
 	<string>random</string>
 	<key>ScheduleTimes</key>
 	<string>08:00,20:00</string>
+	<key>SlotPhotos</key>
+	<dict/>
 </dict>
 </plist>
