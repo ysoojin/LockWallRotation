@@ -5,3 +5,5 @@
 @end
 NSArray<NSString *> *LWRPhotoNames(void);
 UIImage *LWRPhotoThumbnail(NSString *name, CGFloat maxPixel);
+
+NSString *LWRImportPhotoURL(NSURL *url);
