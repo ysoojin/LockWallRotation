@@ -21,6 +21,7 @@ static __weak UIView *LastDiagnosticRoot;
 static BOOL Presenting = NO;
 static NSTimeInterval LastSuppression;
 static UIImageView *ImageLayer;
+static UIImageView *TransitionImageLayer;
 static UIImage *CurrentImage;
 static NSString *CurrentPath;
 static NSTimer *RotationTimer;
@@ -200,7 +201,7 @@ static void LWRRestoreReplicaOutsideCover(UIView *view) {
     }
 }
 static BOOL LWRWallpaperOnlyView(UIView *view, BOOL inCoverTree, BOOL lockWindow) {
-    if (!view || view == ImageLayer || [view isKindOfClass:UIControl.class]) return NO;
+    if (!view || view == ImageLayer || view == TransitionImageLayer || [view isKindOfClass:UIControl.class]) return NO;
     if (inCoverTree && LWRIsFloatingReplica(view)) return !LWRHasForegroundControls(view, 0);
     for (Class cls = view.class; cls && cls != UIView.class; cls = class_getSuperclass(cls)) {
         NSString *n = NSStringFromClass(cls).lowercaseString;
@@ -238,7 +239,7 @@ static void LWRRestoreWallpaperViews(void) {
     [SuppressedFloatingLayers removeAllObjects];
 }
 static void LWRHideWallpaperTree(UIView *view, UIView *root, BOOL inCoverTree, BOOL lockWindow, NSUInteger depth) {
-    if (!view || view == ImageLayer || depth > 24) return;
+    if (!view || view == ImageLayer || view == TransitionImageLayer || depth > 24) return;
     inCoverTree = inCoverTree || view == root;
     if (view != root && ![view isKindOfClass:UIWindow.class] && LWRWallpaperOnlyView(view, inCoverTree, lockWindow)) {
         if (inCoverTree && LWRIsFloatingReplica(view)) {
@@ -259,12 +260,50 @@ static void LWRHideWallpaperTree(UIView *view, UIView *root, BOOL inCoverTree, B
 static void LWRRecordTree(UIView *view, NSMutableString *output, NSUInteger depth, NSUInteger *count) {
     if (!view || depth>16 || *count>=250) return;
     ++*count;
+    NSString *name = view == ImageLayer ? @"LWRMainImage" : (view == TransitionImageLayer ? @"LWRTransitionImage" : NSStringFromClass(view.class));
     [output appendFormat:@"%*s%@ frame=%@ alpha=%.2f hidden=%d layerHidden=%d z=%.1f\n",
-        (int)(depth*2), "", NSStringFromClass(view.class), NSStringFromCGRect(view.frame),
+        (int)(depth*2), "", name, NSStringFromCGRect(view.frame),
         view.alpha, (int)view.hidden, (int)view.layer.hidden, view.layer.zPosition];
     for (UIView *child in view.subviews) LWRRecordTree(child, output, depth+1, count);
 }
+// The pull-down CoverSheet animation has its own background container, outside
+// CSCoverSheetView. The old wallpaper can be exposed while the main view slides in.
+static UIView *LWRFindTransitionBackground(UIView *view, UIView *root, NSUInteger depth) {
+    if (!view || view == root || depth > 12) return nil;
+    if ([NSStringFromClass(view.class) isEqualToString:@"SBCoverSheetPanelBackgroundContainerView"] &&
+        !LWRHasForegroundControls(view, 0)) return view;
+    for (UIView *child in view.subviews) {
+        UIView *found = LWRFindTransitionBackground(child, root, depth+1);
+        if (found) return found;
+    }
+    return nil;
+}
+static void LWRUpdateTransitionBackground(UIWindow *window, UIView *root) {
+    NSString *name = NSStringFromClass(window.class);
+    if (![name isEqualToString:@"SBCoverSheetWindow"]) return;
+    UIView *background = LWRFindTransitionBackground(window, root, 0);
+    if (!background) return;
+    if (TransitionImageLayer.superview != background) {
+        [TransitionImageLayer removeFromSuperview];
+        TransitionImageLayer = [[UIImageView alloc] initWithFrame:background.bounds];
+        TransitionImageLayer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        TransitionImageLayer.contentMode = UIViewContentModeScaleAspectFill;
+        TransitionImageLayer.clipsToBounds = YES;
+        TransitionImageLayer.opaque = YES;
+        TransitionImageLayer.backgroundColor = UIColor.blackColor;
+        TransitionImageLayer.userInteractionEnabled = NO;
+        TransitionImageLayer.accessibilityElementsHidden = YES;
+        TransitionImageLayer.image = CurrentImage;
+        [background addSubview:TransitionImageLayer];
+        DiagnosticDirty = YES;
+    }
+    TransitionImageLayer.frame = background.bounds;
+    if (TransitionImageLayer.image != CurrentImage) TransitionImageLayer.image = CurrentImage;
+    if (background.subviews.lastObject != TransitionImageLayer) [background bringSubviewToFront:TransitionImageLayer];
+}
 static void LWRDetach(void) {
+    [TransitionImageLayer removeFromSuperview];
+    TransitionImageLayer = nil;
     [ImageLayer removeFromSuperview];
     ImageLayer = nil;
     ImageHost = nil;
@@ -279,7 +318,7 @@ static void LWRPresent(void) {
         UIWindow *window = root.window;
         if (!Visible || !Enabled || !CurrentImage) { LWRDetach(); return; }
         // A temporary missing window during AOD transition must not tear down the image.
-        if (!root || !window) return;
+        if (!root) return;
         if (ImageHost != root || ImageLayer.superview != root) {
             LWRDetach();
             ImageLayer = [[UIImageView alloc] initWithFrame:root.bounds];
@@ -304,6 +343,11 @@ static void LWRPresent(void) {
         }
         ImageLayer.frame = root.bounds;
         if (ImageLayer.image != CurrentImage) ImageLayer.image = CurrentImage;
+        if (!window) {
+            LWRHideWallpaperTree(root, root, YES, NO, 0);
+            return;
+        }
+        LWRUpdateTransitionBackground(window, root);
         NSString *windowClass = NSStringFromClass(window.class).lowercaseString;
         BOOL lockWindow = [windowClass containsString:@"coversheet"] || [windowClass containsString:@"lockscreen"];
         // Includes background or floating foreground siblings in the lock-screen
@@ -340,7 +384,7 @@ static void LWRPresent(void) {
         if (LastDiagnosticRoot != root || DiagnosticDirty) {
             DiagnosticDirty = NO;
             LastDiagnosticRoot = root;
-            NSMutableString *report = [NSMutableString stringWithString:@"LockWallRotation v0.3.5 wallpaper hierarchy\n"];
+            NSMutableString *report = [NSMutableString stringWithString:@"LockWallRotation v0.3.6 wallpaper hierarchy\n"];
             NSUInteger count = 0;
             LWRRecordTree(window, report, 0, &count);
             [report writeToFile:@"/var/mobile/Media/LockWallRotation/wallpaper-diagnostic.txt"
@@ -479,10 +523,15 @@ static void LWRInstallReplicaHooks(void) {
 
 %hook CSCoverSheetViewController
 - (void)viewWillAppear:(BOOL)animated {
-    %orig;
     CoverController = (UIViewController *)self;
     Visible = YES;
     LWRRefresh();
+    %orig;
+    LWRPresent();
+}
+- (void)viewWillLayoutSubviews {
+    if (Visible && CoverController == (UIViewController *)self && !Updating) LWRPresent();
+    %orig;
 }
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
