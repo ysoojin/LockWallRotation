@@ -21,6 +21,8 @@ static UIImage *CurrentImage;
 static NSString *CurrentPath;
 static NSTimer *RotationTimer;
 static int ScheduleTimes[LWR_DAY_MINUTES];
+static int ScheduleEnds[LWR_DAY_MINUTES];
+static NSDictionary *SlotEnds;
 static int ScheduleCount;
 static NSString *ScheduleText;
 static NSDictionary *SlotPhotos;
@@ -51,6 +53,20 @@ static void LWRReadSettings(void) {
         RetryAfter = 0;
     }
     if (ScheduleCount <= 0) { Enabled = NO; return; }
+    id endMap = settings[@"SlotEnds"];
+    if (![endMap isKindOfClass:NSDictionary.class]) endMap = @{};
+    if (![SlotEnds isEqual:endMap]) {
+        SlotEnds = [endMap copy];
+        LastSlotKey = nil;
+        RetryAfter = 0;
+    }
+    for (int i=0; i<ScheduleCount; ++i) {
+        int start = ScheduleTimes[i];
+        NSString *key = [NSString stringWithFormat:@"%02d:%02d", start/60, start%60];
+        id end = SlotEnds[key];
+        int parsed = [end isKindOfClass:NSString.class] ? lwr_parse_minute([end UTF8String]) : -1;
+        ScheduleEnds[i] = parsed>=0 ? parsed : ScheduleTimes[(i+1)%ScheduleCount];
+    }
     id mapping = settings[@"SlotPhotos"];
     if (![mapping isKindOfClass:NSDictionary.class]) mapping = @{};
     if (![SlotPhotos isEqual:mapping]) {
@@ -213,7 +229,7 @@ static void LWRPresent(void) {
         }
         if (LastDiagnosticRoot != root) {
             LastDiagnosticRoot = root;
-            NSMutableString *report = [NSMutableString stringWithString:@"LockWallRotation v0.3.1 wallpaper hierarchy\\n"];
+            NSMutableString *report = [NSMutableString stringWithString:@"LockWallRotation v0.3.3 wallpaper hierarchy\\n"];
             NSUInteger count = 0;
             LWRRecordTree(window, report, 0, &count);
             [report writeToFile:@"/var/mobile/Media/LockWallRotation/wallpaper-diagnostic.txt"
@@ -231,7 +247,7 @@ static NSString *LWRSlotKey(NSDate *now, int *minute) {
     calendar.timeZone = NSTimeZone.localTimeZone;
     NSDateComponents *clock = [calendar components:NSCalendarUnitHour | NSCalendarUnitMinute fromDate:now];
     int previous = 0;
-    int slot = lwr_latest_slot(ScheduleTimes, ScheduleCount, (int)(clock.hour*60+clock.minute), &previous);
+    int slot = lwr_range_or_last(ScheduleTimes, ScheduleEnds, ScheduleCount, (int)(clock.hour*60+clock.minute), &previous);
     if (slot < 0) return nil;
     *minute = ScheduleTimes[slot];
     NSDate *day = previous ? [calendar dateByAddingUnit:NSCalendarUnitDay value:-1 toDate:now options:0] : now;
