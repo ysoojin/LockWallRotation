@@ -17,6 +17,7 @@ static NSTimer *RotationTimer;
 static int ScheduleTimes[LWR_DAY_MINUTES];
 static int ScheduleCount;
 static NSString *ScheduleText;
+static NSDictionary *SlotPhotos;
 static NSString *LastSlotKey;
 static NSTimeInterval RetryAfter;
 static BOOL Enabled = YES, RandomOrder = YES, Visible = NO, Updating = NO;
@@ -44,6 +45,13 @@ static void LWRReadSettings(void) {
         RetryAfter = 0;
     }
     if (ScheduleCount <= 0) { Enabled = NO; return; }
+    id mapping = settings[@"SlotPhotos"];
+    if (![mapping isKindOfClass:NSDictionary.class]) mapping = @{};
+    if (![SlotPhotos isEqual:mapping]) {
+        SlotPhotos = [mapping copy];
+        LastSlotKey = nil;
+        RetryAfter = 0;
+    }
     id mode = settings[@"Mode"];
     RandomOrder = !([mode isKindOfClass:NSString.class] && [mode isEqualToString:@"sequential"]);
 }
@@ -121,13 +129,14 @@ static void LWRPresent(void) {
 
 // Each selected time starts a daily range ending at the next selected time.
 // Gregorian local time follows the device timezone, including midnight rollover.
-static NSString *LWRSlotKey(NSDate *now) {
+static NSString *LWRSlotKey(NSDate *now, int *minute) {
     NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
     calendar.timeZone = NSTimeZone.localTimeZone;
     NSDateComponents *clock = [calendar components:NSCalendarUnitHour | NSCalendarUnitMinute fromDate:now];
     int previous = 0;
     int slot = lwr_latest_slot(ScheduleTimes, ScheduleCount, (int)(clock.hour*60+clock.minute), &previous);
     if (slot < 0) return nil;
+    *minute = ScheduleTimes[slot];
     NSDate *day = previous ? [calendar dateByAddingUnit:NSCalendarUnitDay value:-1 toDate:now options:0] : now;
     NSDateComponents *date = [calendar components:NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay fromDate:day];
     return [NSString stringWithFormat:@"%04ld-%02ld-%02ld/%04d", (long)date.year, (long)date.month, (long)date.day, ScheduleTimes[slot]];
@@ -140,7 +149,8 @@ static void LWRRefresh(void) {
     @try {
         LWRReadSettings();
         NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-        NSString *slotKey = Enabled ? LWRSlotKey(NSDate.date) : nil;
+        int minute = -1;
+        NSString *slotKey = Enabled ? LWRSlotKey(NSDate.date, &minute) : nil;
         if (!Enabled || !slotKey) {
             CurrentImage = nil; CurrentPath = nil; LastSlotKey = nil; RetryAfter = 0;
             LWRDetach();
@@ -150,8 +160,18 @@ static void LWRRefresh(void) {
             size_t next = lwr_next(paths.count, idx == NSNotFound ? SIZE_MAX : idx, RandomOrder, arc4random());
             UIImage *image = nil;
             NSString *path = nil;
-            // Try each candidate once if an image is unreadable.
-            for (NSUInteger attempt=0; next != SIZE_MAX && attempt<paths.count; ++attempt) {
+            // An explicit per-time assignment takes priority over global rotation.
+            NSString *timeLabel = [NSString stringWithFormat:@"%02d:%02d", minute/60, minute%60];
+            id fixed = SlotPhotos[timeLabel];
+            if ([fixed isKindOfClass:NSString.class] && [fixed length] && [[fixed lastPathComponent] isEqual:fixed]) {
+                NSString *candidate = [PhotoFolder stringByAppendingPathComponent:fixed];
+                if ([paths containsObject:candidate]) {
+                    image = LWRDecode(candidate);
+                    if (image) path = candidate;
+                }
+            }
+            // If automatic selection (or assigned file missing), try the rotation pool.
+            for (NSUInteger attempt=0; !image && next != SIZE_MAX && attempt<paths.count; ++attempt) {
                 NSUInteger i = (next + attempt) % paths.count;
                 path = paths[i];
                 image = LWRDecode(path);
