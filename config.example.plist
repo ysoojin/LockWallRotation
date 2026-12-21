@@ -10,5 +10,7 @@
 	<string>08:00,20:00</string>
 	<key>SlotPhotos</key>
 	<dict/>
+  <key>SlotEnds</key>
+  <dict><key>08:00</key><string>20:00</string><key>20:00</key><string>08:00</string></dict>
 </dict>
 </plist>
