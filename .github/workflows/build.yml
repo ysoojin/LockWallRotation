@@ -1,0 +1,29 @@
+name: Build RootHide package
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test scheduler and rotation
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror Rotation.c tests/test_rotation.c -o /tmp/lwr-rotation && /tmp/lwr-rotation
+          cc -std=c11 -Wall -Wextra -Werror tests/test_schedule.c -o /tmp/lwr-schedule && /tmp/lwr-schedule
+      - uses: beerpiss/theos-action@v1
+        with:
+          theos-src: https://github.com/roothide/theos
+      - name: Build
+        run: |
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
+          ls -l packages
+          for package in packages/*.deb; do dpkg-deb -I "$package"; test "$(dpkg-deb -f "$package" Architecture)" = iphoneos-arm64e; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LockWallRotation-RootHide
+          path: packages/*.deb
+          if-no-files-found: error

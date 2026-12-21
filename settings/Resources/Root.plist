@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>title</key>
+	<string>LockWallRotation</string>
+	<key>items</key>
+	<array>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>잠금화면 자동 변경</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>활성화</string>
+			<key>key</key>
+			<string>Enabled</string>
+			<key>default</key>
+			<true/>
+			<key>get</key>
+			<string>readSetting:</string>
+			<key>set</key>
+			<string>writeSetting:specifier:</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>변경 시각 설정 (24시간제)</string>
+			<key>action</key>
+			<string>openSchedule</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>label</key>
+			<string>변경 순서</string>
+			<key>key</key>
+			<string>Mode</string>
+			<key>default</key>
+			<string>random</string>
+			<key>get</key>
+			<string>readSetting:</string>
+			<key>set</key>
+			<string>writeSetting:specifier:</string>
+			<key>validTitles</key>
+			<array>
+				<string>랜덤</string>
+				<string>순차</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<string>random</string>
+				<string>sequential</string>
+			</array>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>배경화면 사진</string>
+			<key>footerText</key>
+			<string>Filza에서 사진 폴더에 이미지를 넣으세요. 순차 모드는 파일 이름순으로 표시합니다.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>사진 폴더 경로 복사</string>
+			<key>action</key>
+			<string>copyFolder</string>
+		</dict>
+	</array>
+</dict>
+</plist>
