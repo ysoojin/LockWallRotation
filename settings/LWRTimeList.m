@@ -1,4 +1,5 @@
 #import "LWRTimeList.h"
+#import "LWRPhotoList.h"
 #import "../Schedule.h"
 
 static NSString *const ConfigPath = @"/var/mobile/Media/LockWallRotation/config.plist";
@@ -16,7 +17,7 @@ static NSArray<NSNumber *> *LWRLoadTimes(void) {
     for(int i=0; i<n; i++) [items addObject:@(slots[i])];
     return items;
 }
-static BOOL LWRSaveTimes(NSArray<NSNumber *> *times) {
+static BOOL LWRSaveTimes(NSArray<NSNumber *> *times, NSDictionary *mapping) {
     if (!times.count) return NO;
     NSMutableArray *strings = [NSMutableArray array];
     for (NSNumber *time in times) [strings addObject:LWRTimeLabel(time.integerValue)];
@@ -24,6 +25,7 @@ static BOOL LWRSaveTimes(NSArray<NSNumber *> *times) {
     NSDictionary *old = [NSDictionary dictionaryWithContentsOfFile:ConfigPath];
     if (old) [config addEntriesFromDictionary:old];
     config[@"ScheduleTimes"] = [strings componentsJoinedByString:@","];
+    config[@"SlotPhotos"] = mapping ?: @{};
     [config removeObjectForKey:@"IntervalSeconds"];
     [NSFileManager.defaultManager createDirectoryAtPath:PhotoPath withIntermediateDirectories:YES attributes:nil error:NULL];
     return [config writeToFile:ConfigPath atomically:YES];
@@ -37,12 +39,15 @@ static void LWRError(UIViewController *vc, NSString *message) {
 @interface LWRWheelController : UIViewController <UIPickerViewDataSource, UIPickerViewDelegate>
 @property (nonatomic) NSInteger initialTime;
 @property (nonatomic, strong) UIPickerView *wheel;
-@property (nonatomic, copy) NSString *(^onSave)(NSInteger);
+@property (nonatomic, copy) NSString *photoName;
+@property (nonatomic, strong) UIButton *photoButton;
+@property (nonatomic, strong) UIImageView *preview;
+@property (nonatomic, copy) NSString *(^onSave)(NSInteger, NSString *);
 @end
 @implementation LWRWheelController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"변경 시각";
+    self.title = @"배경화면 예약";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"저장" style:UIBarButtonItemStyleDone target:self action:@selector(saveTime)];
     UILabel *label = [[UILabel alloc] init];
@@ -67,6 +72,27 @@ static void LWRError(UIViewController *vc, NSString *message) {
         [self.wheel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
         [self.wheel.heightAnchor constraintEqualToConstant:216]
     ]];
+    self.preview = [[UIImageView alloc] init];
+    self.preview.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    self.preview.contentMode = UIViewContentModeScaleAspectFit;
+    self.preview.clipsToBounds = YES;
+    self.preview.layer.cornerRadius = 12;
+    self.preview.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.preview];
+    self.photoButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.photoButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.photoButton addTarget:self action:@selector(choosePhoto) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.photoButton];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.preview.topAnchor constraintEqualToAnchor:self.wheel.bottomAnchor constant:8],
+        [self.preview.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [self.preview.heightAnchor constraintEqualToConstant:190],
+        [self.preview.widthAnchor constraintEqualToConstant:140],
+        [self.photoButton.topAnchor constraintEqualToAnchor:self.preview.bottomAnchor constant:12],
+        [self.photoButton.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [self.photoButton.heightAnchor constraintGreaterThanOrEqualToConstant:44]
+    ]];
+    [self refreshPhoto];
     [self.wheel selectRow:self.initialTime/60 inComponent:0 animated:NO];
     [self.wheel selectRow:self.initialTime%60 inComponent:1 animated:NO];
 }
@@ -75,9 +101,22 @@ static void LWRError(UIViewController *vc, NSString *message) {
 - (NSString *)pickerView:(UIPickerView *)pickerView titleForRow:(NSInteger)row forComponent:(NSInteger)component {
     return [NSString stringWithFormat:@"%02ld%@", (long)row, component == 0 ? @"시" : @"분"];
 }
+- (void)refreshPhoto {
+    self.preview.image = LWRPhotoThumbnail(self.photoName, 600) ?: [UIImage systemImageNamed:@"photo"];
+    [self.photoButton setTitle:self.photoName ? @"배경화면 변경" : @"배경화면 선택 (현재: 자동)" forState:UIControlStateNormal];
+}
+- (void)choosePhoto {
+    LWRPhotoListController *photos = [[LWRPhotoListController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    __weak typeof(self) weakSelf = self;
+    photos.onChoose = ^(NSString *name) {
+        weakSelf.photoName = name;
+        [weakSelf refreshPhoto];
+    };
+    [self.navigationController pushViewController:photos animated:YES];
+}
 - (void)saveTime {
     NSInteger time = [self.wheel selectedRowInComponent:0]*60 + [self.wheel selectedRowInComponent:1];
-    NSString *error = self.onSave ? self.onSave(time) : @"저장할 수 없습니다.";
+    NSString *error = self.onSave ? self.onSave(time, self.photoName) : @"저장할 수 없습니다.";
     if (error) { LWRError(self,error); return; }
     [self.navigationController popViewControllerAnimated:YES];
 }
@@ -85,12 +124,20 @@ static void LWRError(UIViewController *vc, NSString *message) {
 
 @interface LWRTimeListController ()
 @property (nonatomic, copy) NSArray<NSNumber *> *times;
+@property (nonatomic, copy) NSDictionary *mapping;
 @end
 @implementation LWRTimeListController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"변경 시각 (24시간제)";
+    self.title = @"배경화면 예약";
     self.times = LWRLoadTimes();
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    self.times = LWRLoadTimes();
+    NSDictionary *config = [NSDictionary dictionaryWithContentsOfFile:ConfigPath];
+    self.mapping = [config[@"SlotPhotos"] isKindOfClass:NSDictionary.class] ? config[@"SlotPhotos"] : @{};
+    [self.tableView reloadData];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 0 ? self.times.count : 1; }
@@ -101,14 +148,18 @@ static void LWRError(UIViewController *vc, NSString *message) {
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
     if (indexPath.section == 1) {
-        cell.textLabel.text = @"＋ 변경 시각 추가";
+        cell.textLabel.text = @"＋ 배경화면 예약 추가";
         cell.textLabel.textColor = UIColor.systemBlueColor;
     } else {
         NSInteger i = indexPath.row;
         NSInteger current = self.times[i].integerValue;
         NSInteger next = self.times[(i+1)%self.times.count].integerValue;
         cell.textLabel.text = LWRTimeLabel(current);
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"~ %@%@까지", i==self.times.count-1 ? @"다음 날 " : @"", LWRTimeLabel(next)];
+        NSString *name = self.mapping[LWRTimeLabel(current)];
+        UIImage *image = LWRPhotoThumbnail(name, 160);
+        cell.imageView.image = image ?: [UIImage systemImageNamed:@"shuffle"];
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"~ %@%@까지 · %@", i==self.times.count-1 ? @"다음 날 " : @"", LWRTimeLabel(next), image ? @"지정 사진" : @"자동"];
+        cell.imageView.contentMode = UIViewContentModeScaleAspectFit;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     }
     return cell;
@@ -122,8 +173,9 @@ static void LWRError(UIViewController *vc, NSString *message) {
         while (initial < LWR_DAY_MINUTES-1 && [self.times containsObject:@(initial)]) initial++;
     }
     wheel.initialTime = initial;
+    if (old) wheel.photoName = self.mapping[LWRTimeLabel(old.integerValue)];
     __weak typeof(self) weakSelf = self;
-    wheel.onSave = ^NSString *(NSInteger time) {
+    wheel.onSave = ^NSString *(NSInteger time, NSString *photo) {
         typeof(self) strongSelf = weakSelf;
         if (!strongSelf) return @"저장할 수 없습니다.";
         NSMutableArray *updated = [strongSelf.times mutableCopy];
@@ -131,22 +183,31 @@ static void LWRError(UIViewController *vc, NSString *message) {
         if ([updated containsObject:@(time)]) return @"이미 등록된 시각입니다.";
         [updated addObject:@(time)];
         [updated sortUsingSelector:@selector(compare:)];
-        if (!LWRSaveTimes(updated)) return @"설정을 저장할 수 없습니다.";
+        NSMutableDictionary *mapping = [strongSelf.mapping mutableCopy];
+        if (old) [mapping removeObjectForKey:LWRTimeLabel(old.integerValue)];
+        if (photo.length) mapping[LWRTimeLabel(time)] = photo;
+        if (!LWRSaveTimes(updated, mapping)) return @"설정을 저장할 수 없습니다.";
+        strongSelf.mapping = mapping;
         strongSelf.times = updated;
         [strongSelf.tableView reloadData];
         return nil;
     };
     [self.navigationController pushViewController:wheel animated:YES];
 }
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath { return indexPath.section==0 ? 76 : 50; }
 - (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
     return indexPath.section==0 && self.times.count>1;
 }
 - (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (style!=UITableViewCellEditingStyleDelete || indexPath.section!=0 || self.times.count<=1) return;
     NSMutableArray *updated = [self.times mutableCopy];
+    NSNumber *removed = updated[indexPath.row];
     [updated removeObjectAtIndex:indexPath.row];
-    if (!LWRSaveTimes(updated)) { LWRError(self,@"설정을 저장할 수 없습니다."); return; }
+    NSMutableDictionary *mapping = [self.mapping mutableCopy];
+    [mapping removeObjectForKey:LWRTimeLabel(removed.integerValue)];
+    if (!LWRSaveTimes(updated, mapping)) { LWRError(self,@"설정을 저장할 수 없습니다."); return; }
     self.times = updated;
+    self.mapping = mapping;
     [tableView reloadData];
 }
 @end
