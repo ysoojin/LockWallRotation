@@ -1,3 +1,4 @@
+#import <CoreFoundation/CoreFoundation.h>
 #import "LWRPhotoList.h"
 #import <PhotosUI/PhotosUI.h>
 #import <ImageIO/ImageIO.h>
@@ -96,6 +97,7 @@ static void LWRConsolidateIdenticalPhotos(void) {
             if (![config writeToFile:LWRConfigPath atomically:YES]) return;
         }
         for (NSString *name in duplicates) [fm removeItemAtPath:LWRPhotoPath(name) error:NULL];
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFSTR("com.lockwall.rotation.settings-changed"), NULL, NULL, YES);
     }
 }
 NSString *LWRImportPhotoURL(NSURL *url) {
@@ -112,7 +114,9 @@ NSString *LWRImportPhotoURL(NSURL *url) {
         NSString *existing = LWRFindIdenticalPhoto(data);
         if (existing) return existing;
         NSString *name = [NSString stringWithFormat:@"%013lld-%@.jpg", (long long)(NSDate.date.timeIntervalSince1970*1000), NSUUID.UUID.UUIDString];
-        return [data writeToFile:LWRPhotoPath(name) options:NSDataWritingAtomic error:NULL] ? name : nil;
+        BOOL ok=[data writeToFile:LWRPhotoPath(name) options:NSDataWritingAtomic error:NULL];
+        if (ok) CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFSTR("com.lockwall.rotation.settings-changed"), NULL, NULL, YES);
+        return ok ? name : nil;
     }
 }
 @interface LWRPhotoListController () <PHPickerViewControllerDelegate>
@@ -221,6 +225,7 @@ NSString *LWRImportPhotoURL(NSURL *url) {
             config[@"SlotPhotos"] = mapping;
             [config writeToFile:LWRConfigPath atomically:YES];
         }
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFSTR("com.lockwall.rotation.settings-changed"), NULL, NULL, YES);
         self.files = LWRPhotoNames();
         [self.tableView reloadData];
     }]];
