@@ -50,6 +50,22 @@ static void LWRError(UIViewController *vc, NSString *message) {
     [vc presentViewController:alert animated:YES completion:nil];
 }
 
+// Repeated periods create a continuous wheel in both directions.
+static const NSInteger LWRWheelCopies = 101;
+static NSInteger LWRWheelPeriod(NSInteger component) { return component == 0 ? 24 : 60; }
+static NSInteger LWRWheelValue(NSInteger row, NSInteger component) {
+    NSInteger period = LWRWheelPeriod(component);
+    return ((row % period) + period) % period;
+}
+static NSInteger LWRWheelMiddleRow(NSInteger value, NSInteger component) {
+    return (LWRWheelCopies/2)*LWRWheelPeriod(component)+LWRWheelValue(value, component);
+}
+static NSInteger LWRWheelMinute(UIPickerView *picker, NSInteger fallback) {
+    NSInteger hour = [picker selectedRowInComponent:0], minute = [picker selectedRowInComponent:1];
+    if (hour<0 || minute<0) return fallback;
+    return LWRWheelValue(hour, 0)*60 + LWRWheelValue(minute, 1);
+}
+
 @interface LWRWheelController : UIViewController <UIPickerViewDataSource, UIPickerViewDelegate, PHPickerViewControllerDelegate>
 @property (nonatomic) NSInteger initialTime;
 @property (nonatomic) NSInteger initialEnd;
@@ -150,15 +166,23 @@ static void LWRError(UIViewController *vc, NSString *message) {
     hint.numberOfLines = 0;
     [stack addArrangedSubview:hint];
     [self refreshPhoto];
-    [self.wheel selectRow:self.initialTime/60 inComponent:0 animated:NO];
-    [self.wheel selectRow:self.initialTime%60 inComponent:1 animated:NO];
-    [self.endWheel selectRow:self.initialEnd/60 inComponent:0 animated:NO];
-    [self.endWheel selectRow:self.initialEnd%60 inComponent:1 animated:NO];
+    [self.wheel selectRow:LWRWheelMiddleRow(self.initialTime/60, 0) inComponent:0 animated:NO];
+    [self.wheel selectRow:LWRWheelMiddleRow(self.initialTime%60, 1) inComponent:1 animated:NO];
+    [self.endWheel selectRow:LWRWheelMiddleRow(self.initialEnd/60, 0) inComponent:0 animated:NO];
+    [self.endWheel selectRow:LWRWheelMiddleRow(self.initialEnd%60, 1) inComponent:1 animated:NO];
 }
 - (NSInteger)numberOfComponentsInPickerView:(UIPickerView *)pickerView { return 2; }
-- (NSInteger)pickerView:(UIPickerView *)pickerView numberOfRowsInComponent:(NSInteger)component { return component == 0 ? 24 : 60; }
+- (NSInteger)pickerView:(UIPickerView *)pickerView numberOfRowsInComponent:(NSInteger)component { return LWRWheelPeriod(component)*LWRWheelCopies; }
 - (NSString *)pickerView:(UIPickerView *)pickerView titleForRow:(NSInteger)row forComponent:(NSInteger)component {
-    return [NSString stringWithFormat:@"%02ld%@", (long)row, component == 0 ? @"시" : @"분"];
+    return [NSString stringWithFormat:@"%02ld%@", (long)LWRWheelValue(row, component), component == 0 ? @"시" : @"분"];
+}
+- (void)pickerView:(UIPickerView *)pickerView didSelectRow:(NSInteger)row inComponent:(NSInteger)component {
+    NSInteger period = LWRWheelPeriod(component);
+    // Recenter without animation only near a physical edge. The selected label is unchanged.
+    if (row < period*10 || row >= period*(LWRWheelCopies-10)) {
+        [pickerView selectRow:LWRWheelMiddleRow(LWRWheelValue(row, component), component)
+                  inComponent:component animated:NO];
+    }
 }
 - (void)refreshPhoto {
     self.preview.image = LWRPhotoThumbnail(self.photoName, 600) ?: [UIImage systemImageNamed:@"photo"];
@@ -212,8 +236,8 @@ static void LWRError(UIViewController *vc, NSString *message) {
 }
 - (void)saveTime {
     if (self.importingPhoto) return;
-    NSInteger time = [self.wheel selectedRowInComponent:0]*60 + [self.wheel selectedRowInComponent:1];
-    NSInteger end = [self.endWheel selectedRowInComponent:0]*60 + [self.endWheel selectedRowInComponent:1];
+    NSInteger time = LWRWheelMinute(self.wheel, self.initialTime);
+    NSInteger end = LWRWheelMinute(self.endWheel, self.initialEnd);
     NSString *error = self.onSave ? self.onSave(time, end, self.photoName) : @"저장할 수 없습니다.";
     if (error) { LWRError(self,error); return; }
     [self.navigationController popViewControllerAnimated:YES];
