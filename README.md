@@ -1,4 +1,4 @@
-# LockWallRotation v0.3.9
+# LockWallRotation v0.3.10
 
 iOS 17.0, iPhone 14 Pro Max, RootHide Dopamine용 잠금화면 배경화면 예약 트윅입니다.
 
@@ -25,6 +25,10 @@ iOS 17.0, iPhone 14 Pro Max, RootHide Dopamine용 잠금화면 배경화면 예�
 - v0.3.8 예약 및 화면 표시 동작 유지
 - 개발용 화면 계층 및 시간 상태 진단 기록 제거
 - GitHub Releases에 검증된 RootHide 패키지 게시
+
+## v0.3.10
+- 시작 및 종료 시각의 시·분 다이얼을 양방향으로 순환합니다. 23↔00시, 59↔00분이 연결됩니다.
+- 예약 동작과 AOD 표시 방식은 변경하지 않습니다.
 
 ## 알려진 제한
 - iPhone 14 Pro Max 및 iOS 17.0에서 시간 예약과 기존 배경 겹침 해결을 실기기로 확인했습니다.
