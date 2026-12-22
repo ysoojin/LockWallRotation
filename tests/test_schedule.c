@@ -42,5 +42,16 @@ int main(void) {
     assert(lwr_range_or_last(starts,ends,3,60,&prev)==2 && prev==1);
     assert(lwr_range_or_last(starts,ends,3,420,&prev)==2 && prev==1);
     assert(lwr_range_or_last(starts,ends,3,480,&prev)==0 && prev==0);
-    puts("Schedule tests passed.");
+    assert(lwr_interval_bucket(1000,1000,5)==0);
+    assert(lwr_interval_bucket(1299.99,1000,5)==0);
+    assert(lwr_interval_bucket(1300,1000,5)==1);
+    assert(lwr_interval_bucket(1900,1000,5)==3);
+    assert(lwr_interval_bucket(999,1000,5)==0);
+    assert(lwr_interval_bucket(1000,1000,0)==-1);
+    assert(lwr_interval_bucket(1000,1000,1441)==-1);
+    assert(lwr_interval_bucket(1060,1000,1)==1);
+    assert(lwr_interval_bucket(87400,1000,1440)==1);
+    assert(lwr_interval_next_delay(1299,1000,5)==1.0);
+    assert(lwr_interval_next_delay(1300,1000,5)==300.0);
+    puts("Schedule and interval tests passed.");
 }
