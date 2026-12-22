@@ -77,4 +77,23 @@ static inline double lwr_interval_next_delay(double now, double anchor, int minu
     double delay=anchor+(bucket+1)*minutes*60.0-now;
     return delay>0.0 ? delay : 0.05;
 }
+// Index of the next strictly later daily start, wrapping at midnight.
+static inline int lwr_next_start(const int *starts, int count, int minute) {
+    if (!starts || count<=0 || minute<0 || minute>=1440) return -1;
+    for (int i=0;i<count;i++) if (starts[i]>minute) return i;
+    return 0;
+}
+// Boundary-aware timer with a five-minute fallback and a prefetch about one minute early.
+// A newly applied slot may need a short second pass to prepare the following one.
+static inline double lwr_adaptive_refresh_delay(double boundary, int needsPreparation, int changedSlot, double retry) {
+    double delay=300.0;
+    if (boundary>0.0) {
+        double target=boundary;
+        if (needsPreparation && boundary>60.1) target=boundary-60.0+0.05;
+        else if (needsPreparation && changedSlot && boundary>0.75) target=0.5;
+        if (target<delay) delay=target;
+    }
+    if (retry>0.0 && retry<delay) delay=retry;
+    return delay>0.05 ? delay : 0.05;
+}
 #endif
