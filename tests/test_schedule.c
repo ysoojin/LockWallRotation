@@ -53,5 +53,17 @@ int main(void) {
     assert(lwr_interval_bucket(87400,1000,1440)==1);
     assert(lwr_interval_next_delay(1299,1000,5)==1.0);
     assert(lwr_interval_next_delay(1300,1000,5)==300.0);
-    puts("Schedule and interval tests passed.");
+    assert(lwr_next_start(starts,3,0)==0);
+    assert(lwr_next_start(starts,3,480)==1);
+    assert(lwr_next_start(starts,3,1320)==0);
+    assert(lwr_next_start(starts,3,1439)==0);
+    assert(lwr_next_start(starts,0,0)==-1);
+    assert(lwr_adaptive_refresh_delay(1800,1,0,-1)==300.0);
+    assert(lwr_adaptive_refresh_delay(120,1,0,-1)>60 && lwr_adaptive_refresh_delay(120,1,0,-1)<60.1);
+    assert(lwr_adaptive_refresh_delay(59,1,1,-1)==0.5);
+    assert(lwr_adaptive_refresh_delay(59,0,0,-1)==59);
+    assert(lwr_adaptive_refresh_delay(-1,0,0,30)==30);
+    assert(lwr_adaptive_refresh_delay(-1,0,0,-1)==300);
+    assert(lwr_adaptive_refresh_delay(0.01,0,0,-1)==0.05);
+    puts("Schedule, interval and adaptive timer tests passed.");
 }
