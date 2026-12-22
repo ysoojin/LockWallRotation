@@ -83,10 +83,8 @@
 		</dict>
 		<dict>
 			<key>cell</key><string>PSButtonCell</string>
-			<key>label</key><string>변경 간격: 5분</string>
-			<key>key</key><string>AutoIntervalMinutes</string>
-			<key>default</key><integer>5</integer>
-			<key>action</key><string>setAutoInterval</string>
+			<key>label</key><string>변경 간격 설정 (시·분)</string>
+			<key>action</key><string>openAutoInterval</string>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSLinkListCell</string>
