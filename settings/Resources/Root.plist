@@ -83,7 +83,7 @@
 		</dict>
 		<dict>
 			<key>cell</key><string>PSButtonCell</string>
-			<key>label</key><string>변경 간격 설정 (시·분)</string>
+			<key>label</key><string>변경 간격 설정 (분)</string>
 			<key>action</key><string>openAutoInterval</string>
 		</dict>
 		<dict>
