@@ -43,3 +43,35 @@ jobs:
             test "$(dpkg-deb -f "$package" Architecture)" = iphoneos-arm64e
             dpkg-deb -c "$package"
           done
+  release:
+    needs: verify
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: LockWallRotation-RootHide
+          path: packages
+      - name: Publish verified RootHide package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(packages/*.deb)
+          test "${#packages[@]}" -eq 1
+          package="${packages[0]}"
+          version="$(dpkg-deb -f "$package" Version)"
+          test "$(dpkg-deb -f "$package" Architecture)" = iphoneos-arm64e
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; leaving it unchanged."
+            exit 0
+          fi
+          gh release create "$tag" "$package" --target "$GITHUB_SHA" \
+            --title "LockWallRotation $version" \
+            --notes "RootHide DEB for iOS 17.0. Existing schedules are retained. AOD display can lag by about one minute due to iOS rendering. No diagnostic logging." 
