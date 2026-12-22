@@ -64,4 +64,17 @@ static inline int lwr_range_or_last(const int *starts, const int *ends, int coun
     }
     return last;
 }
+// Interval mode is anchored at activation, independent of civil-clock schedules.
+// A backward clock correction before the anchor keeps the initial slot.
+static inline long long lwr_interval_bucket(double now, double anchor, int minutes) {
+    if (!(now>=0.0) || !(anchor>=0.0) || now>1e15 || anchor>1e15 || minutes<1 || minutes>1440) return -1;
+    if (now<=anchor) return 0;
+    return (long long)((now-anchor)/(minutes*60.0));
+}
+static inline double lwr_interval_next_delay(double now, double anchor, int minutes) {
+    long long bucket=lwr_interval_bucket(now,anchor,minutes);
+    if (bucket<0) return 5.0;
+    double delay=anchor+(bucket+1)*minutes*60.0-now;
+    return delay>0.0 ? delay : 0.05;
+}
 #endif
