@@ -1,3 +1,4 @@
+#import <CoreFoundation/CoreFoundation.h>
 #import "LWRTimeList.h"
 #import "LWRPhotoList.h"
 #import <PhotosUI/PhotosUI.h>
@@ -42,7 +43,9 @@ static BOOL LWRSaveTimes(NSArray<NSNumber *> *times, NSDictionary *mapping, NSDi
     config[@"SlotEnds"] = encodedEnds;
     [config removeObjectForKey:@"IntervalSeconds"];
     [NSFileManager.defaultManager createDirectoryAtPath:PhotoPath withIntermediateDirectories:YES attributes:nil error:NULL];
-    return [config writeToFile:ConfigPath atomically:YES];
+    BOOL ok=[config writeToFile:ConfigPath atomically:YES];
+    if (ok) CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFSTR("com.lockwall.rotation.settings-changed"), NULL, NULL, YES);
+    return ok;
 }
 static void LWRError(UIViewController *vc, NSString *message) {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"확인" message:message preferredStyle:UIAlertControllerStyleAlert];
