@@ -17,16 +17,12 @@ static __weak UIViewController *LastCoverController;
 static long long LastClockMinute = -1;
 static BOOL ClockPulseQueued = NO, ClockRecovered = NO;
 static BOOL LWRIsUILocked(void);
-static long long LastStatusMinute = -1;
-static NSMutableArray<NSString *> *StatusLines;
 static void LWRInstallClockHooks(void);
 static __weak UIView *ImageHost;
 static NSMapTable<UIView *, NSNumber *> *SuppressedWallpaperViews;
 static NSMapTable<UIView *, NSNumber *> *SuppressedFloatingLayers;
-static BOOL DiagnosticDirty = YES;
 static BOOL ReplicaGuard = NO;
 static void LWRInstallReplicaHooks(void);
-static __weak UIView *LastDiagnosticRoot;
 static BOOL Presenting = NO;
 static NSTimeInterval LastSuppression;
 static UIImageView *ImageLayer;
@@ -172,7 +168,6 @@ static void LWRHideLayer(UIView *view) {
     if (!SuppressedFloatingLayers) SuppressedFloatingLayers = [NSMapTable weakToStrongObjectsMapTable];
     if (![SuppressedFloatingLayers objectForKey:view]) {
         [SuppressedFloatingLayers setObject:@(view.layer.hidden) forKey:view];
-        DiagnosticDirty = YES;
     }
     if (!view.layer.hidden) view.layer.hidden = YES;
 }
@@ -275,17 +270,6 @@ static void LWRHideWallpaperTree(UIView *view, UIView *root, BOOL inCoverTree, B
     }
     for (UIView *child in view.subviews) LWRHideWallpaperTree(child, root, inCoverTree, lockWindow, depth+1);
 }
-// Diagnostic intentionally contains class names, geometry and opacity only.
-// No image content, lock-screen text, notifications or identifiers.
-static void LWRRecordTree(UIView *view, NSMutableString *output, NSUInteger depth, NSUInteger *count) {
-    if (!view || depth>16 || *count>=250) return;
-    ++*count;
-    NSString *name = view == ImageLayer ? @"LWRMainImage" : (view == TransitionImageLayer ? @"LWRTransitionImage" : NSStringFromClass(view.class));
-    [output appendFormat:@"%*s%@ frame=%@ alpha=%.2f hidden=%d layerHidden=%d z=%.1f\n",
-        (int)(depth*2), "", name, NSStringFromCGRect(view.frame),
-        view.alpha, (int)view.hidden, (int)view.layer.hidden, view.layer.zPosition];
-    for (UIView *child in view.subviews) LWRRecordTree(child, output, depth+1, count);
-}
 // The pull-down CoverSheet animation has its own background container, outside
 // CSCoverSheetView. The old wallpaper can be exposed while the main view slides in.
 static UIView *LWRFindTransitionBackground(UIView *view, UIView *root, NSUInteger depth) {
@@ -329,7 +313,6 @@ static void LWRUpdateTransitionBackground(UIWindow *window, UIView *root) {
         TransitionImageLayer.accessibilityElementsHidden = YES;
         LWRSetImageImmediately(TransitionImageLayer, CurrentImage);
         [background addSubview:TransitionImageLayer];
-        DiagnosticDirty = YES;
     }
     TransitionImageLayer.frame = background.bounds;
     LWRSetImageImmediately(TransitionImageLayer, CurrentImage);
@@ -414,15 +397,6 @@ static void LWRPresent(void) {
         if (LastSuppression == 0 || now - LastSuppression >= 0.25) {
             LastSuppression = now;
             LWRHideWallpaperTree(window, root, NO, lockWindow, 0);
-        }
-        if (LastDiagnosticRoot != root || DiagnosticDirty) {
-            DiagnosticDirty = NO;
-            LastDiagnosticRoot = root;
-            NSMutableString *report = [NSMutableString stringWithString:@"LockWallRotation v0.3.8 wallpaper hierarchy\n"];
-            NSUInteger count = 0;
-            LWRRecordTree(window, report, 0, &count);
-            [report writeToFile:@"/var/mobile/Media/LockWallRotation/wallpaper-diagnostic.txt"
-                     atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         }
     } @finally {
         Presenting = NO;
@@ -542,20 +516,6 @@ static void LWRRefresh(void) {
         LWRPresent();
         if (PendingPresentationCommit) dispatch_async(dispatch_get_main_queue(), ^{ LWRCommitPendingPresentation(); });
         if (!changedSlot) LWRPrefetchNext();
-        // Bounded status log, no photos/filenames or notification content.
-        long long statusMinute = (long long)floor(NSDate.date.timeIntervalSince1970/60.0);
-        if (statusMinute != LastStatusMinute) {
-            LastStatusMinute = statusMinute;
-            if (!StatusLines) StatusLines = [NSMutableArray array];
-            [StatusLines addObject:[NSString stringWithFormat:@"%@ target=%@ applied=%@ image=%d main=%d transition=%d clockTick=%d",
-                 NSDate.date, slotKey ?: @"none", LastSlotKey ?: @"none", (int)(CurrentImage != nil),
-                 (int)(ImageLayer && ImageLayer.image == CurrentImage),
-                 (int)(TransitionImageLayer && TransitionImageLayer.image == CurrentImage),
-                 (int)(LastClockMinute == statusMinute)]];
-            if (StatusLines.count>16) [StatusLines removeObjectAtIndex:0];
-            [[StatusLines componentsJoinedByString:@"\n"] writeToFile:@"/var/mobile/Media/LockWallRotation/aod-status.txt"
-                atomically:YES encoding:NSUTF8StringEncoding error:NULL];
-        }
     } @finally {
         Updating = NO;
     }
