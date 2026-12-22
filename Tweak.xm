@@ -45,6 +45,9 @@ static NSDictionary *SlotPhotos;
 static NSString *LastSlotKey;
 static NSTimeInterval RetryAfter;
 static BOOL Enabled = YES, RandomOrder = YES, Visible = NO, Updating = NO;
+static BOOL AutomaticRotation = NO;
+static int AutoIntervalMinutes = 5;
+static NSTimeInterval AutoAnchor = 0;
 
 static void LWRPrepare(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -60,6 +63,26 @@ static void LWRReadSettings(void) {
     if (!settings) { Enabled = NO; return; }
     id enabled = settings[@"Enabled"];
     Enabled = [enabled isKindOfClass:NSNumber.class] ? [enabled boolValue] : YES;
+    BOOL automatic = [settings[@"RotationKind"] isEqual:@"interval"];
+    if (automatic != AutomaticRotation) {
+        AutomaticRotation = automatic;
+        LastSlotKey = nil; LWRClearPrepared(); RetryAfter = 0;
+    }
+    if (AutomaticRotation) {
+        id rawInterval = settings[@"AutoIntervalMinutes"];
+        int interval = [rawInterval isKindOfClass:NSNumber.class] ? [rawInterval intValue] : 5;
+        if (interval<1 || interval>1440) interval=5;
+        id rawAnchor = settings[@"AutoAnchor"];
+        NSTimeInterval anchor = [rawAnchor isKindOfClass:NSNumber.class] ? [rawAnchor doubleValue] : 0;
+        if (!isfinite(anchor) || anchor<0) anchor=0;
+        BOOL random = ![settings[@"AutoMode"] isEqual:@"sequential"];
+        if (interval!=AutoIntervalMinutes || anchor!=AutoAnchor) {
+            LastSlotKey = nil; LWRClearPrepared(); RetryAfter = 0;
+        }
+        if (random!=RandomOrder) LWRClearPrepared();
+        AutoIntervalMinutes=interval; AutoAnchor=anchor; RandomOrder=random;
+        return; // independent of schedule times and assigned photos
+    }
     id raw = settings[@"ScheduleTimes"] ?: @"08:00,20:00";
     if (![raw isKindOfClass:NSString.class]) { Enabled = NO; return; }
     if (![ScheduleText isEqualToString:raw]) {
@@ -104,12 +127,28 @@ static NSArray<NSString *> *LWRPaths(void) {
     NSArray *names = [fm contentsOfDirectoryAtPath:PhotoFolder error:NULL];
     NSSet *extensions = [NSSet setWithArray:@[@"jpg", @"jpeg", @"png", @"heic", @"heif"]];
     NSMutableArray *paths = [NSMutableArray array];
+    NSMutableDictionary<NSNumber *, NSMutableArray<NSString *> *> *bySize = [NSMutableDictionary dictionary];
     for (NSString *name in [names sortedArrayUsingSelector:@selector(localizedStandardCompare:)]) {
         if ([name hasPrefix:@"."] || ![extensions containsObject:name.pathExtension.lowercaseString]) continue;
         NSString *path = [PhotoFolder stringByAppendingPathComponent:name];
         NSDictionary *attributes = [fm attributesOfItemAtPath:path error:NULL];
         if (![attributes[NSFileType] isEqual:NSFileTypeRegular]) continue;
+        NSNumber *size = attributes[NSFileSize];
+        NSMutableArray *sameSize = size ? bySize[size] : nil;
+        BOOL duplicate = NO;
+        if (sameSize.count) {
+            NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:NULL];
+            for (NSString *other in sameSize) {
+                NSData *first = [NSData dataWithContentsOfFile:other options:NSDataReadingMappedIfSafe error:NULL];
+                if (data && [data isEqualToData:first]) { duplicate=YES; break; }
+            }
+        }
+        if (duplicate) continue;
         [paths addObject:path];
+        if (size) {
+            if (!sameSize) { sameSize=[NSMutableArray array]; bySize[size]=sameSize; }
+            [sameSize addObject:path];
+        }
     }
     return paths;
 }
@@ -406,6 +445,11 @@ static void LWRPresent(void) {
 // Each selected time starts a daily range ending at the next selected time.
 // Gregorian local time follows the device timezone, including midnight rollover.
 static NSString *LWRSlotKey(NSDate *now, int *minute) {
+    if (AutomaticRotation) {
+        *minute = -1;
+        long long bucket = lwr_interval_bucket(now.timeIntervalSince1970, AutoAnchor, AutoIntervalMinutes);
+        return bucket<0 ? nil : [NSString stringWithFormat:@"auto/%020lld", bucket];
+    }
     NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
     calendar.timeZone = NSTimeZone.localTimeZone;
     NSDateComponents *clock = [calendar components:NSCalendarUnitHour | NSCalendarUnitMinute fromDate:now];
@@ -426,10 +470,12 @@ static UIImage *LWRSelectImage(int minute, NSString **outPath) {
     NSString *path = nil;
     // An explicit per-time assignment takes priority over global rotation.
     NSString *timeLabel = [NSString stringWithFormat:@"%02d:%02d", minute/60, minute%60];
-    id fixed = SlotPhotos[timeLabel];
+    id fixed = AutomaticRotation ? nil : SlotPhotos[timeLabel];
     if ([fixed isKindOfClass:NSString.class] && [fixed length] && [[fixed lastPathComponent] isEqual:fixed]) {
         NSString *candidate = [PhotoFolder stringByAppendingPathComponent:fixed];
-        if ([paths containsObject:candidate]) {
+        if ([NSFileManager.defaultManager fileExistsAtPath:candidate] &&
+            [@[@"jpg",@"jpeg",@"png",@"heic",@"heif"] containsObject:candidate.pathExtension.lowercaseString] &&
+            [[NSFileManager.defaultManager attributesOfItemAtPath:candidate error:NULL][NSFileType] isEqual:NSFileTypeRegular]) {
             image = LWRDecode(candidate);
             if (image) path = candidate;
         }
@@ -451,7 +497,7 @@ static void LWRPrefetchNext(void) {
     NSDate *now = NSDate.date;
     NSTimeInterval seconds = now.timeIntervalSince1970;
     NSDate *nextMinute = [NSDate dateWithTimeIntervalSince1970:(floor(seconds/60.0)+1.0)*60.0+0.05];
-    NSString *key = LWRSlotKey(nextMinute, &minute);
+    NSString *key = LWRSlotKey(AutomaticRotation ? [now dateByAddingTimeInterval:60.0] : nextMinute, &minute);
     if (!key || [key compare:LastSlotKey] != NSOrderedDescending) return;
     if ([key isEqualToString:PreparedSlotKey]) return;
     LWRClearPrepared();
@@ -534,6 +580,7 @@ static void LWRSchedule(void) {
     }
     NSTimeInterval seconds = NSDate.date.timeIntervalSince1970;
     NSTimeInterval delay = MAX(0.05, MIN(5.0, 60.0 - fmod(seconds, 60.0)));
+    if (AutomaticRotation) delay=MAX(0.05, MIN(delay, lwr_interval_next_delay(seconds, AutoAnchor, AutoIntervalMinutes)));
     dispatch_source_set_timer(RotationTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay*NSEC_PER_SEC)),
                               DISPATCH_TIME_FOREVER, 100*NSEC_PER_MSEC);
 }
