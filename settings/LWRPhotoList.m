@@ -43,6 +43,61 @@ static void LWRPhotoAlert(UIViewController *vc, NSString *message) {
     [alert addAction:[UIAlertAction actionWithTitle:@"확인" style:UIAlertActionStyleCancel handler:nil]];
     [vc presentViewController:alert animated:YES completion:nil];
 }
+// Compare exact stored bytes (the import pipeline normalizes new photos to JPEG).
+// Do not merge visually similar or edited pictures.
+static NSString *LWRFindIdenticalPhoto(NSData *data) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *name in LWRPhotoNames()) {
+        NSString *path = LWRPhotoPath(name);
+        NSNumber *size = [fm attributesOfItemAtPath:path error:NULL][NSFileSize];
+        if (!size || size.unsignedLongLongValue != data.length) continue;
+        NSData *existing = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:NULL];
+        if (existing && [data isEqualToData:existing]) return name;
+    }
+    return nil;
+}
+static void LWRConsolidateIdenticalPhotos(void) {
+    // Only app-owned copies are touched; keep the earliest registered file.
+    @synchronized (LWRPhotoFolder) {
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSMutableDictionary<NSNumber *, NSMutableArray<NSString *> *> *bySize = [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, NSString *> *duplicates = [NSMutableDictionary dictionary];
+        for (NSString *name in LWRPhotoNames()) {
+            NSString *path = LWRPhotoPath(name);
+            NSNumber *size = [fm attributesOfItemAtPath:path error:NULL][NSFileSize];
+            if (!size) continue;
+            NSMutableArray<NSString *> *sameSize = bySize[size];
+            if (!sameSize) { sameSize=[NSMutableArray array]; bySize[size]=sameSize; }
+            if (sameSize.count) {
+                NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:NULL];
+                for (NSString *other in sameSize) {
+                    NSData *first = [NSData dataWithContentsOfFile:LWRPhotoPath(other) options:NSDataReadingMappedIfSafe error:NULL];
+                    if (data && first && [data isEqualToData:first]) { duplicates[name]=other; break; }
+                }
+            }
+            if (!duplicates[name]) [sameSize addObject:name];
+        }
+        if (!duplicates.count) return;
+        // Remap all time reservations before removing a redundant copy.
+        NSDictionary *old = [NSDictionary dictionaryWithContentsOfFile:LWRConfigPath];
+        if (!old && [fm fileExistsAtPath:LWRConfigPath]) return;
+        id rawMapping = old[@"SlotPhotos"];
+        if (rawMapping && ![rawMapping isKindOfClass:NSDictionary.class]) return;
+        NSMutableDictionary *mapping = [rawMapping mutableCopy] ?: [NSMutableDictionary dictionary];
+        BOOL changed = NO;
+        for (NSString *key in mapping.allKeys) {
+            id original = mapping[key];
+            NSString *canonical = [original isKindOfClass:NSString.class] ? duplicates[original] : nil;
+            if (canonical) { mapping[key]=canonical; changed=YES; }
+        }
+        if (changed) {
+            NSMutableDictionary *config = [old mutableCopy];
+            config[@"SlotPhotos"] = mapping;
+            if (![config writeToFile:LWRConfigPath atomically:YES]) return;
+        }
+        for (NSString *name in duplicates) [fm removeItemAtPath:LWRPhotoPath(name) error:NULL];
+    }
+}
 NSString *LWRImportPhotoURL(NSURL *url) {
     if (!url) return nil;
     UIImage *image = LWRImageAtURL(url, 3000);
@@ -51,8 +106,14 @@ NSString *LWRImportPhotoURL(NSURL *url) {
     if (!data.length) return nil;
     NSFileManager *fm = NSFileManager.defaultManager;
     if (![fm createDirectoryAtPath:LWRPhotoFolder withIntermediateDirectories:YES attributes:nil error:NULL]) return nil;
-    NSString *name = [NSString stringWithFormat:@"%013lld-%@.jpg", (long long)(NSDate.date.timeIntervalSince1970*1000), NSUUID.UUID.UUIDString];
-    return [data writeToFile:LWRPhotoPath(name) options:NSDataWritingAtomic error:NULL] ? name : nil;
+    // Multi-select PHPicker callbacks may arrive concurrently; serialize the
+    // check-and-write so two callbacks cannot register the same photo twice.
+    @synchronized (LWRPhotoFolder) {
+        NSString *existing = LWRFindIdenticalPhoto(data);
+        if (existing) return existing;
+        NSString *name = [NSString stringWithFormat:@"%013lld-%@.jpg", (long long)(NSDate.date.timeIntervalSince1970*1000), NSUUID.UUID.UUIDString];
+        return [data writeToFile:LWRPhotoPath(name) options:NSDataWritingAtomic error:NULL] ? name : nil;
+    }
 }
 @interface LWRPhotoListController () <PHPickerViewControllerDelegate>
 @property (nonatomic, copy) NSArray<NSString *> *files;
@@ -62,6 +123,7 @@ NSString *LWRImportPhotoURL(NSURL *url) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = self.onChoose ? @"배경화면 선택" : @"배경화면 관리";
+    if (!self.onChoose) LWRConsolidateIdenticalPhotos();
     self.files = LWRPhotoNames();
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
