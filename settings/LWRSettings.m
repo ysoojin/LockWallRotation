@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <Preferences/PSListController.h>
 #import <Preferences/PSSpecifier.h>
 #import "LWRTimeList.h"
@@ -25,7 +26,9 @@ static BOOL LWRWriteAutoInterval(NSInteger interval) {
     if (![fm createDirectoryAtPath:PhotoPath withIntermediateDirectories:YES attributes:nil error:NULL] ||
         ![config writeToFile:Path atomically:YES]) return NO;
     NSDictionary *saved=[NSDictionary dictionaryWithContentsOfFile:Path];
-    return [saved[@"AutoIntervalMinutes"] isEqual:@(interval)] && [saved[@"AutoAnchor"] isEqual:anchor];
+    BOOL ok=[saved[@"AutoIntervalMinutes"] isEqual:@(interval)] && [saved[@"AutoAnchor"] isEqual:anchor];
+    if (ok) CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFSTR("com.lockwall.rotation.settings-changed"), NULL, NULL, YES);
+    return ok;
 }
 
 @interface LWRSettingsController : PSListController
@@ -80,6 +83,8 @@ static BOOL LWRWriteAutoInterval(NSInteger interval) {
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"저장 실패" message:@"설정 파일을 기록할 수 없습니다." preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"확인" style:UIAlertActionStyleDefault handler:nil]];
         [self presentViewController:alert animated:YES completion:nil];
+    } else {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFSTR("com.lockwall.rotation.settings-changed"), NULL, NULL, YES);
     }
     [self reloadSpecifier:specifier];
 }
