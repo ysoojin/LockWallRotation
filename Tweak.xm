@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <ImageIO/ImageIO.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
@@ -462,6 +463,25 @@ static NSString *LWRSlotKey(NSDate *now, int *minute) {
     return [NSString stringWithFormat:@"%04ld-%02ld-%02ld/%04d", (long)date.year, (long)date.month, (long)date.day, ScheduleTimes[slot]];
 }
 
+// Calculate the next actual start boundary in local calendar time.
+// A schedule gap holds the previous image until the next start.
+static NSDate *LWRNextBoundary(NSDate *now) {
+    if (!Enabled) return nil;
+    if (AutomaticRotation) {
+        return [now dateByAddingTimeInterval:lwr_interval_next_delay(now.timeIntervalSince1970, AutoAnchor, AutoIntervalMinutes)];
+    }
+    if (ScheduleCount<=0) return nil;
+    NSCalendar *calendar=[[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+    calendar.timeZone=NSTimeZone.localTimeZone;
+    NSDateComponents *parts=[calendar components:NSCalendarUnitHour|NSCalendarUnitMinute fromDate:now];
+    int index=lwr_next_start(ScheduleTimes, ScheduleCount, (int)(parts.hour*60+parts.minute));
+    if (index<0) return nil;
+    NSDateComponents *target=[[NSDateComponents alloc] init];
+    target.hour=ScheduleTimes[index]/60;
+    target.minute=ScheduleTimes[index]%60;
+    target.second=0;
+    return [calendar nextDateAfterDate:now matchingComponents:target options:NSCalendarMatchNextTime];
+}
 static UIImage *LWRSelectImage(int minute, NSString **outPath) {
     NSArray<NSString *> *paths = LWRPaths();
     NSUInteger idx = CurrentPath ? [paths indexOfObject:CurrentPath] : NSNotFound;
@@ -495,9 +515,9 @@ static void LWRPrefetchNext(void) {
     // Prepare only the immediately upcoming slot, never show it early.
     int minute = -1;
     NSDate *now = NSDate.date;
-    NSTimeInterval seconds = now.timeIntervalSince1970;
-    NSDate *nextMinute = [NSDate dateWithTimeIntervalSince1970:(floor(seconds/60.0)+1.0)*60.0+0.05];
-    NSString *key = LWRSlotKey(AutomaticRotation ? [now dateByAddingTimeInterval:60.0] : nextMinute, &minute);
+    NSDate *boundary=LWRNextBoundary(now);
+    if (!boundary || [boundary timeIntervalSinceDate:now]>60.1) return;
+    NSString *key = LWRSlotKey([boundary dateByAddingTimeInterval:0.05], &minute);
     if (!key || [key compare:LastSlotKey] != NSOrderedDescending) return;
     if ([key isEqualToString:PreparedSlotKey]) return;
     LWRClearPrepared();
@@ -515,7 +535,7 @@ static void LWRCommitPendingPresentation(void) {
     PendingPresentationCommit = NO;
     [CATransaction flush];
 }
-static void LWRSchedule(void);
+static void LWRSchedule(BOOL changedSlot);
 static void LWRStopTimer(void) {
     if (RotationTimer) { dispatch_source_cancel(RotationTimer); RotationTimer = nil; }
 }
@@ -565,10 +585,10 @@ static void LWRRefresh(void) {
     } @finally {
         Updating = NO;
     }
-    LWRSchedule();
+    LWRSchedule(changedSlot);
 }
 
-static void LWRSchedule(void) {
+static void LWRSchedule(BOOL changedSlot) {
     if (!Visible) { LWRStopTimer(); return; }
     // A dispatch timer is independent of UIKit's run-loop tracking modes.
     // Never request a device wake: AOD clock updates provide a second trigger.
@@ -578,11 +598,15 @@ static void LWRSchedule(void) {
         dispatch_source_set_event_handler(RotationTimer, ^{ LWRRefresh(); LWRCommitPendingPresentation(); });
         dispatch_resume(RotationTimer);
     }
-    NSTimeInterval seconds = NSDate.date.timeIntervalSince1970;
-    NSTimeInterval delay = MAX(0.05, MIN(5.0, 60.0 - fmod(seconds, 60.0)));
-    if (AutomaticRotation) delay=MAX(0.05, MIN(delay, lwr_interval_next_delay(seconds, AutoAnchor, AutoIntervalMinutes)));
+    NSDate *now=NSDate.date;
+    NSDate *boundary=LWRNextBoundary(now);
+    double until=boundary ? [boundary timeIntervalSinceDate:now] : -1.0;
+    double retry=(RetryAfter>0) ? RetryAfter-NSProcessInfo.processInfo.systemUptime : -1.0;
+    // A five-minute fallback catches manual Filza changes if no notification was sent.
+    // Otherwise wake only for preloading, the actual boundary or an image retry.
+    double delay=lwr_adaptive_refresh_delay(until, Enabled && CurrentImage && !PreparedSlotKey, changedSlot, retry);
     dispatch_source_set_timer(RotationTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay*NSEC_PER_SEC)),
-                              DISPATCH_TIME_FOREVER, 100*NSEC_PER_MSEC);
+                              DISPATCH_TIME_FOREVER, delay>60 ? 1000*NSEC_PER_MSEC : 100*NSEC_PER_MSEC);
 }
 static BOOL LWRIsUILocked(void) {
     // Read-only query; fail closed on SDK/OS variations. Never lock or unlock.
@@ -623,8 +647,18 @@ static void LWRClockPulse(UIView *clock) {
             CoverController = active;
             ClockRecovered = YES;
             Visible = YES;
+            LWRRefresh();
+            return;
         }
-        LWRRefresh();
+        if (ClockRecovered && !LWRIsUILocked()) { LWRRefresh(); return; }
+        int scheduledMinute=-1;
+        NSString *key=Enabled ? LWRSlotKey(NSDate.date,&scheduledMinute) : nil;
+        NSDate *boundary=LWRNextBoundary(NSDate.date);
+        BOOL needsPreparation=Enabled && CurrentImage && !PreparedSlotKey && boundary && [boundary timeIntervalSinceNow]<=60.1;
+        BOOL pendingRetry=Enabled && (!CurrentImage || (key && ![key isEqualToString:LastSlotKey])) &&
+                         NSProcessInfo.processInfo.systemUptime>=RetryAfter;
+        if (pendingRetry || needsPreparation || (Enabled && CurrentImage && ImageLayer.superview!=activeRoot)) LWRRefresh();
+        else if (Enabled && CurrentImage) LWRPresent(); // keep foreground suppression intact
     });
 }
 
@@ -689,6 +723,27 @@ static void LWRInstallClockHooks(void) {
             }
         }
     }
+}
+
+// Events from the settings bundle replace the old five-second polling loop.
+static void LWRSettingsChanged(CFNotificationCenterRef center, void *observer, CFNotificationName name,
+                               const void *object, CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LWRClearPrepared();
+        RetryAfter=0;
+        if (CurrentPath && ![NSFileManager.defaultManager fileExistsAtPath:CurrentPath]) {
+            CurrentPath=nil; CurrentImage=nil; LastSlotKey=nil;
+        }
+        if (Visible) LWRRefresh();
+    });
+}
+static void LWRClockChanged(void) {
+    if (!Visible) return;
+    int minute=-1;
+    NSString *key=Enabled ? LWRSlotKey(NSDate.date,&minute) : nil;
+    if (key && LastSlotKey && [key compare:LastSlotKey]==NSOrderedAscending) LastSlotKey=nil;
+    LWRClearPrepared();
+    if (Visible) LWRRefresh();
 }
 
 // Install lazily when PosterBoard is actually loaded: avoid a global UIView hook.
@@ -791,5 +846,9 @@ static void LWRInstallReplicaHooks(void) {
         %init;
         LWRInstallReplicaHooks();
         LWRInstallClockHooks();
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, LWRSettingsChanged,
+            CFSTR("com.lockwall.rotation.settings-changed"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationSignificantTimeChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note){ LWRClockChanged(); }];
+        [NSNotificationCenter.defaultCenter addObserverForName:NSSystemTimeZoneDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note){ LWRClockChanged(); }];
     }
 }
