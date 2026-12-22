@@ -31,9 +31,30 @@ static BOOL LWRWriteAutoInterval(NSInteger interval) {
 @interface LWRSettingsController : PSListController
 @end
 @implementation LWRSettingsController
+- (PSSpecifier *)refreshIntervalTitle {
+    for (PSSpecifier *item in _specifiers) {
+        if ([item.identifier isEqualToString:@"LWRIntervalButton"] ||
+            [[item propertyForKey:@"id"] isEqual:@"LWRIntervalButton"]) {
+            NSString *title=[NSString stringWithFormat:@"변경 간격: %ld분",(long)LWRReadAutoInterval()];
+            // PSButtonCell reads the specifier's name, not just its label property.
+            item.name=title;
+            [item setProperty:title forKey:@"label"];
+            return item;
+        }
+    }
+    return nil;
+}
 - (NSArray *)specifiers {
-    if (!_specifiers) _specifiers = [self loadSpecifiersFromPlistName:@"Root" target:self];
+    if (!_specifiers) {
+        _specifiers = [self loadSpecifiersFromPlistName:@"Root" target:self];
+        [self refreshIntervalTitle];
+    }
     return _specifiers;
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    PSSpecifier *item=[self refreshIntervalTitle];
+    if (item) [self reloadSpecifier:item];
 }
 - (id)readSetting:(PSSpecifier *)specifier {
     NSDictionary *settings = [NSDictionary dictionaryWithContentsOfFile:Path];
@@ -96,6 +117,8 @@ static BOOL LWRWriteAutoInterval(NSInteger interval) {
             [self showIntervalError:@"변경 간격을 저장할 수 없습니다. 다시 시도해 주세요."];
             return;
         }
+        PSSpecifier *item=[self refreshIntervalTitle];
+        if (item) [self reloadSpecifier:item];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
