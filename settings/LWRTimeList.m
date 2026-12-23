@@ -125,8 +125,8 @@ static NSInteger LWRWheelMinute(UIPickerView *picker, NSInteger fallback) {
     actions.axis = UILayoutConstraintAxisVertical;
     actions.spacing = 4;
     [actions addArrangedSubview:self.photoStatus];
-    NSArray *titles = @[@"사진 보관함에서 선택", @"등록된 배경화면 선택", @"자동 선택 (랜덤 / 순차)"];
-    NSArray *selectors = @[@"chooseLibraryPhoto", @"choosePhoto", @"useAutomaticPhoto"];
+    NSArray *titles = @[@"사진 보관함에서 선택", @"등록된 배경화면 선택", @"크기·위치 조절", @"자동 선택 (랜덤 / 순차)"];
+    NSArray *selectors = @[@"chooseLibraryPhoto", @"choosePhoto", @"editPhotoLayout", @"useAutomaticPhoto"];
     for (NSUInteger i=0;i<titles.count;i++) {
         UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
         [button setTitle:titles[i] forState:UIControlStateNormal];
@@ -190,6 +190,11 @@ static NSInteger LWRWheelMinute(UIPickerView *picker, NSInteger fallback) {
 - (void)refreshPhoto {
     self.preview.image = LWRPhotoThumbnail(self.photoName, 600) ?: [UIImage systemImageNamed:@"photo"];
     self.photoStatus.text = self.photoName ? @"지정 사진" : @"현재: 자동 선택";
+}
+- (void)editPhotoLayout {
+    if (self.importingPhoto) return;
+    if (!self.photoName.length) { LWRError(self,@"먼저 배경화면을 선택하세요."); return; }
+    [self.navigationController pushViewController:LWRPhotoEditor(self.photoName) animated:YES];
 }
 - (void)useAutomaticPhoto {
     if (self.importingPhoto) return;
