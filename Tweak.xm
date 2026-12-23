@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #import "Rotation.h"
 #import "Schedule.h"
+#import "ImageLayout.h"
 
 static NSString * const Config = @"/var/mobile/Media/LockWallRotation/config.plist";
 static NSString * const PhotoFolder = @"/var/mobile/Media/LockWallRotation/Photos";
@@ -30,6 +31,9 @@ static UIImageView *ImageLayer;
 static UIImageView *TransitionImageLayer;
 static UIImage *CurrentImage;
 static NSString *CurrentPath;
+static NSString *PhotoFitMode;
+static NSDictionary *PhotoAdjustments;
+static BOOL LayoutDirty = NO;
 static UIImage *PreparedImage;
 static NSString *PreparedPath, *PreparedSlotKey;
 static BOOL PendingPresentationCommit = NO;
@@ -64,6 +68,14 @@ static void LWRReadSettings(void) {
     if (!settings) { Enabled = NO; return; }
     id enabled = settings[@"Enabled"];
     Enabled = [enabled isKindOfClass:NSNumber.class] ? [enabled boolValue] : YES;
+    id fit = settings[@"PhotoFitMode"];
+    if (![@[@"fit",@"fill",@"stretch"] containsObject:fit ?: @""]) fit = @"fit";
+    id adjustments = settings[@"PhotoAdjustments"];
+    if (![adjustments isKindOfClass:NSDictionary.class]) adjustments = @{};
+    if (![PhotoFitMode isEqual:fit] || ![PhotoAdjustments isEqual:adjustments]) {
+        PhotoFitMode = [fit copy]; PhotoAdjustments = [adjustments copy];
+        LayoutDirty = YES; LWRClearPrepared();
+    }
     BOOL automatic = [settings[@"RotationKind"] isEqual:@"interval"];
     if (automatic != AutomaticRotation) {
         AutomaticRotation = automatic;
@@ -170,6 +182,37 @@ static UIImage *LWRDecode(NSString *path) {
     UIImage *result = [UIImage imageWithCGImage:image];
     CGImageRelease(image);
     return result;
+}
+
+static UIImage *LWRRenderImage(UIImage *image, NSString *path) {
+    if (!image || !path) return image;
+    id entry = PhotoAdjustments[path.lastPathComponent];
+    BOOL manual = [entry isKindOfClass:NSDictionary.class];
+    LWRImageMode mode = manual ? LWRManual : [PhotoFitMode isEqual:@"fill"] ? LWRFill :
+                        [PhotoFitMode isEqual:@"stretch"] ? LWRStretch : LWRFit;
+    if (mode == LWRFill) return image; // existing aspect-fill presentation
+    double zoom=1, x=0, y=0;
+    if (manual) {
+        if ([entry[@"zoom"] isKindOfClass:NSNumber.class]) zoom=[entry[@"zoom"] doubleValue];
+        if ([entry[@"x"] isKindOfClass:NSNumber.class]) x=[entry[@"x"] doubleValue];
+        if ([entry[@"y"] isKindOfClass:NSNumber.class]) y=[entry[@"y"] doubleValue];
+    }
+    UIScreen *screen = UIScreen.mainScreen;
+    CGSize bounds = screen.bounds.size;
+    CGFloat width=MIN(bounds.width,bounds.height)*screen.scale;
+    CGFloat height=MAX(bounds.width,bounds.height)*screen.scale;
+    if (height>3000) { width*=3000/height; height=3000; }
+    width=round(width); height=round(height);
+    LWRImageRect rect=lwr_image_rect(image.size.width,image.size.height,width,height,mode,zoom,x,y);
+    if (rect.width<=0 || rect.height<=0) return image;
+    UIGraphicsImageRendererFormat *format=[UIGraphicsImageRendererFormat defaultFormat];
+    format.scale=1; format.opaque=YES;
+    UIGraphicsImageRenderer *renderer=[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(width,height) format:format];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        CGContextSetFillColorWithColor(context.CGContext,UIColor.blackColor.CGColor);
+        CGContextFillRect(context.CGContext,CGRectMake(0,0,width,height));
+        [image drawInRect:CGRectMake(rect.x,rect.y,rect.width,rect.height)];
+    }];
 }
 
 // Keep only the replacement image visible, not the system's separate wallpaper
@@ -508,7 +551,7 @@ static UIImage *LWRSelectImage(int minute, NSString **outPath) {
         if (image) break;
     }
     if (outPath) *outPath = image ? path : nil;
-    return image;
+    return LWRRenderImage(image,path);
 }
 static void LWRPrefetchNext(void) {
     if (!Enabled || !CurrentImage || !LastSlotKey) return;
@@ -553,6 +596,13 @@ static void LWRRefresh(void) {
         NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
         int minute = -1;
         NSString *slotKey = Enabled ? LWRSlotKey(NSDate.date, &minute) : nil;
+        if (LayoutDirty) {
+            LayoutDirty = NO;
+            if (Enabled && slotKey && CurrentImage && CurrentPath && [slotKey isEqual:LastSlotKey]) {
+                UIImage *updated = LWRRenderImage(LWRDecode(CurrentPath),CurrentPath);
+                if (updated) CurrentImage=updated;
+            }
+        }
         if (!Enabled || !slotKey) {
             CurrentImage = nil; CurrentPath = nil; LastSlotKey = nil; RetryAfter = 0;
             LWRClearPrepared();
