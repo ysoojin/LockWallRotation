@@ -1,6 +1,6 @@
 Package: com.lockwall.rotation
 Name: LockWallRotation
-Version: 0.4.4
+Version: 0.4.5
 Architecture: iphoneos-arm64e
 Description: Scheduled lock screen wallpaper rotation for iOS 17 RootHide.
 Maintainer: LockWallRotation
