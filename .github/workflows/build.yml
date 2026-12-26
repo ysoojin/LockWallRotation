@@ -10,7 +10,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Test scheduler, rotation and image layout
+      - name: Test scheduler, rotation, image layout and AOD policy
         run: |
           cc -std=c11 -Wall -Wextra -Werror Rotation.c tests/test_rotation.c -o /tmp/lwr-rotation && /tmp/lwr-rotation
           cc -std=c11 -Wall -Wextra -Werror tests/test_schedule.c -o /tmp/lwr-schedule && /tmp/lwr-schedule
