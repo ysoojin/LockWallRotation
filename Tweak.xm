@@ -11,6 +11,7 @@
 #import "Rotation.h"
 #import "Schedule.h"
 #import "ImageLayout.h"
+#import "AODPolicy.h"
 
 static NSString * const Config = @"/var/mobile/Media/LockWallRotation/config.plist";
 static NSString * const PhotoFolder = @"/var/mobile/Media/LockWallRotation/Photos";
@@ -51,6 +52,9 @@ static NSString *LastSlotKey;
 static NSTimeInterval RetryAfter;
 static BOOL Enabled = YES, RandomOrder = YES, Visible = NO, Updating = NO;
 static BOOL AutomaticRotation = NO;
+static BOOL ShowAODWallpaper = NO;
+static NSInteger BacklightTarget = -1;
+static NSTimeInterval BacklightTargetUntil = 0;
 static int AutoIntervalMinutes = 5;
 static NSTimeInterval AutoAnchor = 0;
 
@@ -68,6 +72,8 @@ static void LWRReadSettings(void) {
     if (!settings) { Enabled = NO; return; }
     id enabled = settings[@"Enabled"];
     Enabled = [enabled isKindOfClass:NSNumber.class] ? [enabled boolValue] : YES;
+    id showAOD = settings[@"ShowAODWallpaper"];
+    ShowAODWallpaper = [showAOD isKindOfClass:NSNumber.class] && [showAOD boolValue];
     id fit = settings[@"PhotoFitMode"];
     if (![@[@"fit",@"fill",@"stretch"] containsObject:fit ?: @""]) fit = @"fit";
     id adjustments = settings[@"PhotoAdjustments"];
@@ -365,6 +371,67 @@ static UIView *LWRFindTransitionBackground(UIView *view, UIView *root, NSUIntege
     }
     return nil;
 }
+// Read-only access to native display state. Never change the system backlight.
+// Guard private selectors and their ABI for different iOS builds.
+static id LWRBacklightController(void) {
+    Class cls=NSClassFromString(@"SBBacklightController");
+    SEL shared=NSSelectorFromString(@"sharedInstanceIfExists");
+    if (!cls) return nil;
+    if (![cls respondsToSelector:shared]) shared=NSSelectorFromString(@"sharedInstance");
+    Method method=class_getClassMethod(cls,shared);
+    if (!method || method_getNumberOfArguments(method)!=2) return nil;
+    char ret[16]={0}; method_getReturnType(method,ret,sizeof(ret));
+    if (ret[0]!='@') return nil;
+    return ((id(*)(id,SEL))objc_msgSend)(cls,shared);
+}
+static NSInteger LWRReadBacklightState(id controller) {
+    SEL selector=NSSelectorFromString(@"backlightState");
+    Method method=class_getInstanceMethod([controller class],selector);
+    if (!controller || !method || method_getNumberOfArguments(method)!=2) return -1;
+    char ret[16]={0}; method_getReturnType(method,ret,sizeof(ret));
+    switch (ret[0]) {
+        case 'q': case 'Q': return ((NSInteger(*)(id,SEL))objc_msgSend)(controller,selector);
+        case 'i': case 'I': return ((int(*)(id,SEL))objc_msgSend)(controller,selector);
+        default: return -1;
+    }
+}
+static BOOL LWRReadScreenDim(id controller, BOOL *known) {
+    *known=NO;
+    SEL selector=NSSelectorFromString(@"screenIsDim");
+    Method method=class_getInstanceMethod([controller class],selector);
+    if (!controller || !method || method_getNumberOfArguments(method)!=2) return NO;
+    char ret[16]={0}; method_getReturnType(method,ret,sizeof(ret));
+    if (ret[0]!='B' && ret[0]!='c') return NO;
+    *known=YES;
+    return ((BOOL(*)(id,SEL))objc_msgSend)(controller,selector);
+}
+static BOOL LWRShouldBlackAOD(void) {
+    if (ShowAODWallpaper) return NO;
+    id controller=LWRBacklightController();
+    NSInteger state=LWRReadBacklightState(controller);
+    if (BacklightTarget>=0 && (state<0 || NSProcessInfo.processInfo.systemUptime<BacklightTargetUntil))
+        state=BacklightTarget;
+    BOOL known=NO, dim=NO;
+    if (state<0) dim=LWRReadScreenDim(controller,&known);
+    return lwr_hide_aod_wallpaper(ShowAODWallpaper,state,known,dim);
+}
+static UIImage *LWRPresentationImage(void) {
+    if (!CurrentImage || !LWRShouldBlackAOD()) return CurrentImage;
+    // Keep an opaque black replacement in the same protected layer instead of
+    // detaching it (which would restore the system wallpaper / floating replica).
+    static UIImage *blackImage;
+    if (!blackImage) {
+        UIGraphicsImageRendererFormat *format=[UIGraphicsImageRendererFormat defaultFormat];
+        format.scale=1; format.opaque=YES;
+        UIGraphicsImageRenderer *renderer=[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(1,1) format:format];
+        blackImage=[renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+            CGContextSetFillColorWithColor(context.CGContext,UIColor.blackColor.CGColor);
+            CGContextFillRect(context.CGContext,CGRectMake(0,0,1,1));
+        }];
+    }
+    return blackImage;
+}
+
 // Set the predecoded bitmap directly in the same Core Animation transaction,
 // instead of relying on a later UIKit display pass.
 static void LWRSetImageImmediately(UIImageView *view, UIImage *image) {
@@ -379,7 +446,7 @@ static void LWRSetImageImmediately(UIImageView *view, UIImage *image) {
     [CATransaction commit];
     PendingPresentationCommit = YES;
 }
-static void LWRUpdateTransitionBackground(UIWindow *window, UIView *root) {
+static void LWRUpdateTransitionBackground(UIWindow *window, UIView *root, UIImage *presentationImage) {
     NSString *name = NSStringFromClass(window.class);
     if (![name isEqualToString:@"SBCoverSheetWindow"]) return;
     UIView *background = LWRFindTransitionBackground(window, root, 0);
@@ -394,11 +461,11 @@ static void LWRUpdateTransitionBackground(UIWindow *window, UIView *root) {
         TransitionImageLayer.backgroundColor = UIColor.blackColor;
         TransitionImageLayer.userInteractionEnabled = NO;
         TransitionImageLayer.accessibilityElementsHidden = YES;
-        LWRSetImageImmediately(TransitionImageLayer, CurrentImage);
+        LWRSetImageImmediately(TransitionImageLayer, presentationImage);
         [background addSubview:TransitionImageLayer];
     }
     TransitionImageLayer.frame = background.bounds;
-    LWRSetImageImmediately(TransitionImageLayer, CurrentImage);
+    LWRSetImageImmediately(TransitionImageLayer, presentationImage);
     if (background.subviews.lastObject != TransitionImageLayer) [background bringSubviewToFront:TransitionImageLayer];
 }
 static void LWRDetach(void) {
@@ -442,12 +509,13 @@ static void LWRPresent(void) {
             [root insertSubview:ImageLayer atIndex:insertion];
         }
         ImageLayer.frame = root.bounds;
-        LWRSetImageImmediately(ImageLayer, CurrentImage);
+        UIImage *presentationImage=LWRPresentationImage();
+        LWRSetImageImmediately(ImageLayer, presentationImage);
         if (!window) {
             LWRHideWallpaperTree(root, root, YES, NO, 0);
             return;
         }
-        LWRUpdateTransitionBackground(window, root);
+        LWRUpdateTransitionBackground(window, root, presentationImage);
         NSString *windowClass = NSStringFromClass(window.class).lowercaseString;
         BOOL lockWindow = [windowClass containsString:@"coversheet"] || [windowClass containsString:@"lockscreen"];
         // Includes background or floating foreground siblings in the lock-screen
@@ -787,6 +855,56 @@ static void LWRSettingsChanged(CFNotificationCenterRef center, void *observer, C
         if (Visible) LWRRefresh();
     });
 }
+// On display transitions, replace only our existing layers before the native
+// animation. The refresh after the transition reconciles the current time slot.
+static void LWRBacklightWillChange(NSInteger state) {
+    BacklightTarget=state;
+    BacklightTargetUntil=NSProcessInfo.processInfo.systemUptime+2.0;
+    if (!Visible || !Enabled || !CurrentImage || ShowAODWallpaper) return;
+    UIImage *image=LWRPresentationImage();
+    LWRSetImageImmediately(ImageLayer,image);
+    LWRSetImageImmediately(TransitionImageLayer,image);
+}
+static void LWRBacklightDidChange(void) {
+    if (!Visible || !Enabled || ShowAODWallpaper) return;
+    if (!LWRShouldBlackAOD()) LWRRefresh();
+    else LWRPresent();
+    LWRCommitPendingPresentation();
+}
+%group LWRBacklightHooks
+%hook SBBacklightController
+- (void)_notifyObserversWillTransitionToBacklightState:(NSInteger)state source:(NSInteger)source {
+    BOOL main=[NSThread isMainThread];
+    if (main) LWRBacklightWillChange(state);
+    %orig;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!main) LWRBacklightWillChange(state);
+        LWRBacklightDidChange();
+    });
+}
+%end
+%end
+static void LWRInstallBacklightHooks(void) {
+    static BOOL installed=NO;
+    if (installed) return;
+    Class cls=NSClassFromString(@"SBBacklightController");
+    Method m=class_getInstanceMethod(cls,NSSelectorFromString(@"_notifyObserversWillTransitionToBacklightState:source:"));
+    if (!m || method_getNumberOfArguments(m)!=4) return;
+    char ret[16]={0}, a[16]={0}, b[16]={0};
+    method_getReturnType(m,ret,sizeof(ret));
+    method_getArgumentType(m,2,a,sizeof(a));
+    method_getArgumentType(m,3,b,sizeof(b));
+    if (ret[0]!='v' || (a[0]!='q' && a[0]!='Q') || (b[0]!='q' && b[0]!='Q')) return;
+    installed=YES;
+    %init(LWRBacklightHooks);
+}
+static void LWRDisplayNotification(CFNotificationCenterRef center, void *observer, CFNotificationName name,
+                                   const void *object, CFDictionaryRef info) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LWRBacklightDidChange();
+    });
+}
+
 static void LWRClockChanged(void) {
     if (!Visible) return;
     int minute=-1;
@@ -846,6 +964,7 @@ static void LWRInstallReplicaHooks(void) {
     CoverController = (UIViewController *)self;
     LastCoverController = CoverController;
     LWRInstallClockHooks();
+    LWRInstallBacklightHooks();
     ClockRecovered = NO;
     Visible = YES;
     LWRRefresh();
@@ -896,6 +1015,11 @@ static void LWRInstallReplicaHooks(void) {
         %init;
         LWRInstallReplicaHooks();
         LWRInstallClockHooks();
+        LWRInstallBacklightHooks();
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, LWRDisplayNotification,
+            CFSTR("com.apple.springboard.hasBlankedScreen"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, LWRDisplayNotification,
+            CFSTR("com.apple.springboard.hasUnblankedScreen"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, LWRSettingsChanged,
             CFSTR("com.lockwall.rotation.settings-changed"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationSignificantTimeChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note){ LWRClockChanged(); }];
