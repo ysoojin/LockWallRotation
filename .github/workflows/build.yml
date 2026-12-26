@@ -15,6 +15,7 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror Rotation.c tests/test_rotation.c -o /tmp/lwr-rotation && /tmp/lwr-rotation
           cc -std=c11 -Wall -Wextra -Werror tests/test_schedule.c -o /tmp/lwr-schedule && /tmp/lwr-schedule
           cc -std=c11 -Wall -Wextra -Werror tests/test_image_layout.c -lm -o /tmp/lwr-layout && /tmp/lwr-layout
+          cc -std=c11 -Wall -Wextra -Werror tests/test_aod_policy.c -o /tmp/lwr-aod && /tmp/lwr-aod
       - uses: beerpiss/theos-action@v1
         with:
           theos-src: https://github.com/roothide/theos
@@ -75,4 +76,4 @@ jobs:
           fi
           gh release create "$tag" "$package" --target "$GITHUB_SHA" \
             --title "LockWallRotation $version" \
-            --notes "RootHide DEB for iOS 17.0. Existing schedules are retained. AOD display can lag by about one minute due to iOS rendering. No diagnostic logging." 
+            --notes "RootHide DEB for iOS 17.0. Existing schedules are retained. AOD wallpaper display defaults to off and can be enabled in Settings. When enabled, AOD rendering can lag. No diagnostic logging." 
