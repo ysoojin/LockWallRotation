@@ -27,6 +27,14 @@
 			<string>writeSetting:specifier:</string>
 		</dict>
 		<dict>
+			<key>cell</key><string>PSSwitchCell</string>
+			<key>label</key><string>AOD 배경화면 표시</string>
+			<key>key</key><string>ShowAODWallpaper</string>
+			<key>default</key><false/>
+			<key>get</key><string>readSetting:</string>
+			<key>set</key><string>writeSetting:specifier:</string>
+		</dict>
+		<dict>
 			<key>cell</key><string>PSLinkListCell</string>
 			<key>label</key><string>변경 모드</string>
 			<key>key</key><string>RotationKind</string>
